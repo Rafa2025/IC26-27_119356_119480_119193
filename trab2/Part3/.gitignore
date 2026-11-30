@@ -1,0 +1,9 @@
+# build output
+img_lossy_enc
+img_lossy_dec
+img_lossy_probe
+san/
+# unit-test programs (keep their sources)
+test_*
+!test_*.c
+!test_*.py
