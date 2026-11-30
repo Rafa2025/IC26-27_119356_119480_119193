@@ -26,7 +26,7 @@ photos), `palette` (23 Kodak `.256` + `arial.ppm`, reported separately), `raw16`
 | L9 | **Entropy coder adaptation: fixed shift and counter-based (adaptive rate) both implemented**, compile-time switch, keep the better (experiment) | Counter-based learns faster from a cold start; measure it |
 | L10 | **`-q` → target PSNR**, linear in dB between P_min and P_max. P_max = rounding ceiling − 9 dB, ceiling = 10·log10(12 · peak²) (8-bit: ≈ 50 dB, RMS error ≈ 0.8: visually perfect but never near lossless). P_min per bit depth chosen on the dataset so that q = 1 gives ≈ 0.1–0.2 bpp; the 16-bit range is measured on raw16 before it is fixed | Same q behaves sensibly for 8 and 16 bit; q = 100 never approaches lossless |
 | L11 | **Rate control: bisection on Δ** with the coefficient-domain error estimate (gains × colour weights), **the output-rounding correction from the audio codec, and a mandatory real-decode check** from the start | The audio codec missed high targets by up to 0.33 dB without these |
-| L12 | **Threads: OpenMP** for colour transform, DWT and the step search (deterministic); **one entropy-coded stream per subband** (not split for threads); output identical for any thread count | Compression first; splitting streams restarts contexts |
+| L12 | **Threads: OpenMP** for colour transform, DWT, quantization and the step search (deterministic); **one entropy-coded stream for the whole image** (changed in M2 from "one per subband": with one coder the models of a set carry over from band to band and from Y to Cb/Cr, and the format has no per-band lengths); the coefficient coder is serial; output identical for any thread count | Compression first; splitting streams restarts contexts. Entropy coding is a small part of the time (encode ≈ 0.1–0.2 s for 512×768) |
 | L13 | **Build: `-O3`, no `-march=native`, `-ffp-contract=off`** | Same float results on any machine; no illegal-instruction risk |
 | L14 | **Not done**: quality layers, progressive decoding, post-filter, per-image filter/level search, EBCOT | Not graded, or not expected to raise PSNR |
 | L15 | **Straight to C** (no Python prototype); experiments through compile-time / command-line switches | Audio codec as template |
@@ -36,7 +36,7 @@ photos), `palette` (23 Kodak `.256` + `arial.ppm`, reported separately), `raw16`
 | | Milestone | Done when |
 |---|---|---|
 | M1 | I/O, colour, DWT round trip, quantize → dequantize → PSNR (no coding), entropy estimate | DWT reconstruction error < 1e-3 on all sizes; estimated PSNR ≈ real PSNR |
-| M2 | Context coder + decoder | encode → decode works on every image |
+| M2 | Context coder + decoder | encode → decode works on every image (**done**: `test_roundtrip.py`, also under sanitizers) |
 | M3 | Rate control, `-q` mapping, reconstruction offset | achieved PSNR ≥ target, within 0.1 dB |
 | M4 | Experiments + benchmarks vs JPEG, JPEG 2000, JPEG XL | numbers final |
 | — | Report | submitted |
@@ -50,6 +50,27 @@ photos), `palette` (23 Kodak `.256` + `arial.ppm`, reported separately), `raw16`
 | X3 | ICT vs per-image KLT vs none (PPM) | BD-rate on ppm natural |
 | X4 | Encoder rounding offset R | 0.3..0.5 |
 | X5 | Reconstruction offset | none / global / per subband |
-| X6 | Contexts | none / neighbours / + parent |
-| X7 | Coder adaptation | fixed shift 4, 5, 6 vs counter-based |
+| X6 | Contexts | none / neighbours / + parent / + luma for chroma / zero blocks (`-DCTX_FLAGS=`, bits 0–3) |
+| X7 | Coder adaptation | fixed shift 4, 5, 6 vs counter-based (`-DADAPT_COUNTER=`, `-DPROB_SHIFT=`) |
+| X9 | Sign coding | direct bit (now) vs context from neighbour signs |
 | X8 | P_min / P_max per bit depth | bpp at q = 1 and q = 100 per group |
+
+## M2 – coefficient coder and file format (2026-11-30)
+
+| # | Decision | Reason |
+|---|---|---|
+| C1 | **Order**: Y, then Cb, Cr; inside a component, LL then detail bands coarse → fine | Parent and luma are known when a coefficient is coded |
+| C2 | **LL band**: MED prediction (JPEG-LS) from decoded LL values, residual coded with its own model set | LL values are large and smooth; the residual is small |
+| C3 | **Binarization** (audio codec): zero flag, sign (direct bit), unary `|v|>1 … >14`, Exp-Golomb of `|v|−15` (adaptive prefix, direct suffix) | Tested design; the escape keeps any value codable |
+| C4 | **Contexts** (no side information): neighbours m = 2|L|+2|U|+|UL|+|UR|+|L2|+|U2| (magnitudes capped at 15) → 8 classes; parent magnitude 0/1/2+; for Cb/Cr +3 if the luma coefficient at the same position is non-zero. Zero flag uses neighbours × parent/luma; unary bits use neighbours. Model sets: (luma, chroma) × (LL, level 1, level 2, level ≥ 3) | Standard wavelet-coder contexts (neighbours + parent) |
+| C5 | **Zero blocks**: 8×8 blocks per band, one flag each (context: left block, upper block, parent 4×4 region non-zero); per row of blocks, flags first, then the coefficients line by line | Cheap skipping of the many empty high-band regions while keeping raster order for the neighbour context |
+| C6 | **Format**: 36-byte header (magic `IC3W`, version, kind, bpp, byte order, channels, colour, filter, levels, rows, cols, maxval, step and θ as float32, CRC-32), then the range-coder stream. The encoder quantizes with the float32 step it stores | The decoder rebuilds exactly the image the encoder measured |
+| C7 | **Output format = input format** (RAW keeps its byte order, PNM header regenerated without comments) | Assignment; comments carry no image data |
+| C8 | **Decoder robustness**: every header field validated, the stream must be consumed exactly, no output file on error | As in Part 2 |
+| C9 | **Range coder: 15-bit probabilities** (audio codec: 11) | Most coefficients are zero: an 11-bit model cannot code a near-certain bit for less than ~0.02 bit; 15-bit gets ~0.001 |
+| C10 | **CRC-32 of the decoded samples** in the header: the encoder computes it on the image it rebuilt itself, the decoder checks it before writing | Without it ~4 % of random bit flips (mostly in step / θ) decoded silently to a different image; now every damage that changes the output is rejected. Cost: 4 bytes, one pass over the samples. It also checks encoder/decoder agreement end to end |
+
+First numbers (M2, `-s` step, no rate control, θ = 0):
+- Real rate ≈ 22 % below the order-0 estimate of M1 (Lena 0.51 vs 0.65 bpp at the same step).
+- Lena gray: 37.49 dB at 16798 bytes; OpenJPEG 9/7 (`-I`): 37.41 dB at 16780 bytes.
+- Peppers colour: ≈ 32.84 dB at 0.99 bpp; OpenJPEG 32.95 dB. Level with JPEG 2000 before any M3 tuning.

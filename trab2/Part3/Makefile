@@ -23,7 +23,7 @@ SANFLAGS = -O1 -g -Wall -Wextra -std=c11 -ffp-contract=off -I../Part2 \
 SRC     = $(filter-out %_main.c test_%.c,$(wildcard *.c)) ../Part2/imgfile.c
 HDR     = $(wildcard *.h) ../Part2/imgfile.h
 UNITS   = $(patsubst %.c,%,$(wildcard test_*.c))
-BIN     = img_lossy_probe
+BIN     = img_lossy_enc img_lossy_dec img_lossy_probe
 
 all: $(BIN)
 
