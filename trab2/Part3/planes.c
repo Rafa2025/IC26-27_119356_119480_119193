@@ -10,7 +10,7 @@ static float mid_value(uint32_t maxval) { return (float)((maxval + 1) / 2); }
 int planes_alloc(Planes *p, int rows, int cols, int nc, int colour, uint32_t maxval)
 {
     size_t n = (size_t)rows * cols;
-    *p = (Planes){rows, cols, nc, nc == 3 ? colour : COLOUR_NONE, maxval, {NULL, NULL, NULL}};
+    *p = (Planes){rows, cols, nc, nc == 3 ? colour : COLOUR_NONE, {{0}}, maxval, {NULL, NULL, NULL}};
     for (int c = 0; c < nc; c++) {
         p->c[c] = calloc(n ? n : 1, sizeof(float));
         if (!p->c[c]) { planes_free(p); return -1; }
@@ -31,6 +31,10 @@ int planes_from_image(const Image *im, int colour, Planes *p)
         for (size_t i = 0; i < n; i++) dst[i] = (float)src[i * nc] - mid;
     }
     if (p->colour == COLOUR_ICT) ict_forward(p->c[0], p->c[1], p->c[2], n);
+    if (p->colour == COLOUR_KLT) {
+        klt_matrix(p->c[0], p->c[1], p->c[2], n, p->klt);
+        mat_forward(p->c[0], p->c[1], p->c[2], n, (const float (*)[3])p->klt);
+    }
     return 0;
 }
 
@@ -39,6 +43,7 @@ void planes_to_samples(Planes *p, uint16_t *out)
     size_t n = (size_t)p->rows * p->cols;
     int nc = p->nc;
     if (p->colour == COLOUR_ICT) ict_inverse(p->c[0], p->c[1], p->c[2], n);
+    if (p->colour == COLOUR_KLT) mat_inverse(p->c[0], p->c[1], p->c[2], n, (const float (*)[3])p->klt);
     float mid = mid_value(p->maxval), top = (float)p->maxval;
     for (int c = 0; c < nc; c++) {
         const float *src = p->c[c];
@@ -62,13 +67,16 @@ void planes_free(Planes *p)
 
 double psnr_samples(const uint16_t *a, const uint16_t *b, uint64_t n, int bpp)
 {
-    double se = 0;
+    /* integer sum: exact, so the same for any number of threads (a double
+       reduction depends on the order, and the rate control compares this
+       value with the target). 65535^2 * 2^34 samples still fits. */
+    uint64_t se = 0;
     #pragma omp parallel for reduction(+ : se) schedule(static)
     for (uint64_t i = 0; i < n; i++) {
-        double d = (double)a[i] - b[i];
-        se += d * d;
+        int64_t d = (int64_t)a[i] - b[i];
+        se += (uint64_t)(d * d);
     }
     if (se == 0) return INFINITY;
     double peak = (double)((1u << bpp) - 1);
-    return 10.0 * log10(peak * peak / (se / (double)n));
+    return 10.0 * log10(peak * peak / ((double)se / (double)n));
 }

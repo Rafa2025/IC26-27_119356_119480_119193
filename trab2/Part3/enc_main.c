@@ -11,8 +11,8 @@
  *   -s step      fixed global step, no rate control (experiments)
  *   -l N         wavelet levels (default: from the image size)
  *   -f 97|53     wavelet filter (default 97)
- *   -c ict|none  colour transform for PPM images (default ict)
- *   -R r         encoder rounding offset, 0..0.5 (default 0.4)
+ *   -c klt|ict|none  colour transform for PPM images (default klt, per image; ict = JPEG 2000 YCbCr)
+ *   -R r         encoder rounding offset, 0..0.5 (default 0.3)
  *   -T theta     force one reconstruction offset, -0.5..0.5, for every band
  *                (default: the centroid of each band, sent in the file)
  *   -v           print size, bpp and PSNR of the decoded image
@@ -37,8 +37,8 @@ static void usage(void)
             "  -s step       fixed global quantization step instead of -q (no rate control)\n"
             "  -l levels     wavelet levels (default: from the image size)\n"
             "  -f 97|53      wavelet filter (default 97)\n"
-            "  -c ict|none   colour transform for PPM images (default ict)\n"
-            "  -R r          encoder rounding offset, 0..0.5 (default 0.4)\n"
+            "  -c klt|ict|none  colour transform for PPM images (default klt: per image)\n"
+            "  -R r          encoder rounding offset, 0..0.5 (default 0.3)\n"
             "  -T theta      force the reconstruction offset, -0.5..0.5 (default: per band)\n"
             "  -v            print size, bpp and PSNR\n", QUALITY_DEFAULT);
     exit(2);
@@ -62,6 +62,7 @@ static double real(const char *s)
 
 int main(int argc, char **argv)
 {
+    lossy_default_threads();
     RawParams raw = {0, 0, 8, 1};
     int raw_given = 0, endian_given = 0, verbose = 0, modes = 0;
     long quality = QUALITY_DEFAULT;
@@ -89,7 +90,8 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(a, "-c") && more) {
             const char *v = argv[++i];
-            p.colour = !strcmp(v, "ict") ? COLOUR_ICT : !strcmp(v, "none") ? COLOUR_NONE : -1;
+            p.colour = !strcmp(v, "ict") ? COLOUR_ICT : !strcmp(v, "klt") ? COLOUR_KLT
+                     : !strcmp(v, "none") ? COLOUR_NONE : -1;
             if (p.colour < 0) usage();
         }
         else if (!strcmp(a, "-R") && more) p.R = (float)real(argv[++i]);
@@ -135,8 +137,8 @@ int main(int argc, char **argv)
         remove(out);
     } else if (verbose) {
         if (p.step <= 0) printf("target %.4f dB, ", p.target_db);
-        printf("%s: %ux%u, %d levels, step %.6g (est %.3f dB, %d decodes): %llu bytes, %.4f bpp, PSNR %.4f dB\n",
-               in, im.cols, im.rows, st.levels, st.step, st.est_db, st.decodes,
+        printf("%s: %ux%u, %d levels, step %.6g (est %.3f dB, %d estimates, %d decodes): %llu bytes, %.4f bpp, PSNR %.4f dB\n",
+               in, im.cols, im.rows, st.levels, st.step, st.est_db, st.estimates, st.decodes,
                (unsigned long long)st.bytes, st.bpp, st.psnr);
     }
     img_free(&im);

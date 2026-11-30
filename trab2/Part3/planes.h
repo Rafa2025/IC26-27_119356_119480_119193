@@ -13,12 +13,13 @@
 
 #include "imgfile.h"
 
-enum { COLOUR_NONE = 0, COLOUR_ICT = 1 };
+enum { COLOUR_NONE = 0, COLOUR_ICT = 1, COLOUR_KLT = 2 };
 
 typedef struct {
     int rows, cols;
     int nc;            /* components: 1 or 3 */
-    int colour;        /* COLOUR_NONE or COLOUR_ICT */
+    int colour;        /* COLOUR_NONE, COLOUR_ICT or COLOUR_KLT */
+    float klt[3][3];   /* COLOUR_KLT: the forward matrix (colour.h) */
     uint32_t maxval;   /* largest sample value of the output */
     float *c[3];       /* nc planes of rows * cols floats */
 } Planes;

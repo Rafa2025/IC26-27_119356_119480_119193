@@ -4,7 +4,8 @@
 
 #include "ratectl.h"
 
-#define BISECT_ROUNDS 24
+#define SEARCH_ROUNDS 40     /* estimate passes per search (typically 3-6 are used) */
+#define SEARCH_TOL    0.005  /* dB above the (corrected) target that ends a search */
 #define VERIFY_TRIES  20
 #define VERIFY_SHRINK 0.995
 #define CORRECT_ROUNDS 5      /* real decodes to correct the estimate's bias */
@@ -34,6 +35,7 @@ static double rounded_var(double s2)
 
 double ratectl_estimate(const RateCtl *rc, double step)
 {
+    if (rc->estimates) ++*rc->estimates;
     const Layout *L = rc->L;
     double se = 0;
     for (int c = 0; c < L->nc; c++)
@@ -61,28 +63,38 @@ static double to_float(double s, double min_step)
     return f;
 }
 
-/* Largest step whose estimate reaches db (bracket, then bisect on log step). */
-static double search(const RateCtl *rc, double db)
+/* A step whose estimate is in [db, db + SEARCH_TOL), starting from guess:
+   PSNR falls by about 20 dB per decade of step, which gives the first move;
+   then regula falsi on log(step) inside the bracket, with a bisection every
+   third round so it cannot stall. If the estimate never comes that close (a
+   flat or jumping curve), the largest step seen with estimate >= db. */
+static double search(const RateCtl *rc, double db, double guess)
 {
-    double s0 = sqrt(12.0 * rc->peak * rc->peak / pow(10.0, db / 10.0));
-    s0 = clampd(s0, rc->min_step, rc->max_step);
-    double lo = clampd(s0 / 8, rc->min_step, rc->max_step);
-    double hi = clampd(s0 * 8, rc->min_step, rc->max_step);
-    while (ratectl_estimate(rc, lo) < db && lo > rc->min_step) {
-        hi = lo;
-        lo = clampd(lo / 8, rc->min_step, rc->max_step);
+    double s = guess > 0 ? guess : sqrt(12.0 * rc->peak * rc->peak / pow(10.0, db / 10.0));
+    s = clampd(s, rc->min_step, rc->max_step);
+    double lo = 0, flo = 0, hi = INFINITY, fhi = 0;    /* est(lo) >= db > est(hi) */
+    for (int i = 0; i < SEARCH_ROUNDS; i++) {
+        double f = ratectl_estimate(rc, s) - db;
+        if (f >= 0) {
+            if (f < SEARCH_TOL) return s;
+            if (s > lo) { lo = s; flo = f; }
+        } else if (s < hi) { hi = s; fhi = f; }
+        double ns;
+        if (lo > 0 && isfinite(hi)) {
+            if (hi / lo < 1 + 1e-5) break;
+            double a = log(lo), b = log(hi);
+            ns = isfinite(flo) ? exp(a + (b - a) * flo / (flo - fhi)) : 0;
+            if (i % 3 == 2 || !(ns > lo && ns < hi)) ns = sqrt(lo * hi);
+        } else if (lo > 0) {                   /* only above the target: larger step */
+            if (lo >= rc->max_step) return lo;
+            ns = isfinite(flo) ? lo * pow(10.0, flo / 20.0) * 1.05 : lo * 8;
+        } else {                               /* only below: smaller step */
+            if (hi <= rc->min_step) return hi;
+            ns = hi * pow(10.0, fhi / 20.0) / 1.05;
+        }
+        s = clampd(ns, rc->min_step, rc->max_step);
     }
-    while (ratectl_estimate(rc, hi) >= db && hi < rc->max_step) {
-        lo = hi;
-        hi = clampd(hi * 8, rc->min_step, rc->max_step);
-    }
-    if (ratectl_estimate(rc, hi) >= db) return hi;       /* even the largest step is enough */
-    if (ratectl_estimate(rc, lo) < db) return lo;        /* the smallest step is not enough */
-    for (int i = 0; i < BISECT_ROUNDS; i++) {
-        double mid = sqrt(lo * hi);
-        if (ratectl_estimate(rc, mid) >= db) lo = mid; else hi = mid;
-    }
-    return lo;
+    return lo > 0 ? lo : clampd(hi, rc->min_step, rc->max_step);
 }
 
 double ratectl_find_step(const RateCtl *rc, double *achieved_db)
@@ -95,7 +107,7 @@ double ratectl_find_step(const RateCtl *rc, double *achieved_db)
     /* Search on the estimate, measure the real PSNR, correct the estimate by
        the difference seen at that step, search again. */
     for (int i = 0; i < CORRECT_ROUNDS; i++) {
-        double s = to_float(search(rc, db - bias), rc->min_step);
+        double s = to_float(search(rc, db - bias, step), rc->min_step);
         if (i > 0 && s == step) break;
         step = s;
         real = rc->real_psnr(rc->ctx, step);

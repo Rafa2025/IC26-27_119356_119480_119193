@@ -66,10 +66,11 @@ static void test_bands(int w, int h, int levels)
     free(seen);
 }
 
-/* 2-D impulse in the middle of each band of a 512x512 plane, 4 levels. */
-static void test_gains(int f)
+/* 2-D impulse in the middle of each band of a 512x512 plane (levels 0 = no
+   transform: gain 1). */
+static void test_gains(int f, int levels)
 {
-    const int w = 512, h = 512, levels = 4;
+    const int w = 512, h = 512;
     Band b[3 * DWT_MAX_LEVELS + 1];
     int nb = dwt_bands(w, h, levels, b);
     float *a = malloc((size_t)w * h * sizeof *a);
@@ -97,6 +98,33 @@ static void test_colour(void)
     for (int i = 0; i < N; i++)
         err = fmaxf(err, fmaxf(fabsf(r[i] - r0[i]), fmaxf(fabsf(g[i] - g0[i]), fabsf(bl[i] - b0[i]))));
     CHECK(err < 1e-2f, "ICT round trip error %g", err);   /* the rounded constants are not an exact inverse */
+
+    /* KLT: orthonormal for correlated, rank-1 (gray) and constant data; round trip */
+    for (int kind = 0; kind < 3; kind++) {
+        for (int i = 0; i < N; i++) {
+            float base = urand();
+            r0[i] = kind == 2 ? 5.0f : base;
+            g0[i] = kind == 2 ? 5.0f : kind == 1 ? base : 0.8f * base + 0.2f * urand();
+            b0[i] = kind == 2 ? 5.0f : kind == 1 ? base : 0.5f * base + 0.5f * urand();
+            r[i] = r0[i], g[i] = g0[i], bl[i] = b0[i];
+        }
+        float m[3][3];
+        klt_matrix(r, g, bl, N, m);
+        double worst = 0;
+        for (int a = 0; a < 3; a++)
+            for (int b = 0; b < 3; b++) {
+                double d = 0;
+                for (int k = 0; k < 3; k++) d += (double)m[a][k] * m[b][k];
+                worst = fmax(worst, fabs(d - (a == b)));
+            }
+        CHECK(worst < 1e-5, "KLT case %d: matrix not orthonormal (%g)", kind, worst);
+        mat_forward(r, g, bl, N, (const float (*)[3])m);
+        mat_inverse(r, g, bl, N, (const float (*)[3])m);
+        err = 0;
+        for (int i = 0; i < N; i++)
+            err = fmaxf(err, fmaxf(fabsf(r[i] - r0[i]), fmaxf(fabsf(g[i] - g0[i]), fabsf(bl[i] - b0[i]))));
+        CHECK(err < 1e-4f, "KLT case %d: round trip error %g", kind, err);
+    }
     for (int c = 0; c < 3; c++) {
         float y[1] = {0}, cb[1] = {0}, cr[1] = {0};
         (c == 0 ? y : c == 1 ? cb : cr)[0] = 1.0f;
@@ -115,8 +143,8 @@ int main(void)
         int maxl = dwt_max_levels(sizes[i][0], sizes[i][1]);
         for (int l = 0; l <= maxl; l++) test_bands(sizes[i][0], sizes[i][1], l);
     }
-    test_gains(FILTER_97);
-    test_gains(FILTER_53);
+    for (int l = 0; l <= 4; l += 4) test_gains(FILTER_97, l);
+    for (int l = 0; l <= 4; l += 4) test_gains(FILTER_53, l);
     test_colour();
 
     printf("synthesis gains (1.0 = orthonormal)\n%-5s %5s %8s %8s %8s %8s\n", "", "level", "LL", "HL/LH", "HH", "");

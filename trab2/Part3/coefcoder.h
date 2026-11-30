@@ -16,7 +16,7 @@
  *
  * A value v (coefficient or LL residual) is binarized as in the audio codec:
  *   1. v == 0 ?                   model Z[set][nctx][pctx]
- *   2. sign                       direct bit
+ *   2. sign                       model SG[set][orientation][signs of L, U] (LL: direct bit)
  *   3. |v| > 1 ? ... |v| > 14 ?   model U[set][nctx][i]  (unary, stops at "no")
  *   4. |v| >= 15: |v| - 15        Exp-Golomb: prefix model EG[set][i], suffix direct
  *
@@ -48,6 +48,13 @@
 #define CTX_FLAGS 15
 #endif
 
+/* Experiment X9: 1 = code the sign of detail coefficients with a model chosen
+   by the signs of the left and upper neighbours (3 x 3) and the band
+   orientation (default: -1.7% BD-rate); 0 = direct bit. */
+#ifndef SIGN_CTX
+#define SIGN_CTX 1
+#endif
+
 #define CC_NCTX    8
 #define CC_PCTX    6
 #define CC_NUNARY  14
@@ -61,6 +68,7 @@ typedef struct {
     Prob u[CC_NCTX][CC_NUNARY];
     Prob eg[CC_EG_MAX + 1];
     Prob zb[8];
+    Prob sg[4][9];
 } ModelSet;
 
 typedef struct {
@@ -68,6 +76,7 @@ typedef struct {
     ModelSet set[2][4];
     uint8_t *mag[3];      /* per component, rows x cols: capped |value| decoded so far */
     uint8_t *blk;         /* zero-block flags of the current band */
+    int8_t *sgn[3];       /* SIGN_CTX: sign (-1, 0, 1) of each value decoded so far */
     int theta[3][3 * DWT_MAX_LEVELS + 1];   /* offset code per component and band
                                                (encoder: input; decoder: output, 0 if empty) */
 } CoefCoder;

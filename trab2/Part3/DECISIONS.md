@@ -18,10 +18,10 @@ photos), `palette` (23 Kodak `.256` + `arial.ppm`, reported separately), `raw16`
 | L1 | **Architecture: the audio codec's strategy applied to images** – wavelet transform, one global quantization step weighted per subband, one-pass context-adaptive coding of the quantized coefficients, rate control by a step search. **No EBCOT / bitplanes / PCRD.** | Grading is bpp vs PSNR, speed and memory; EBCOT mainly buys embedding (truncation, layers), which is not graded. A non-embedded context coder matches JPEG 2000 on PSNR with far less code and time, and reuses tested parts of the audio codec (ranked 1st). |
 | L2 | **Reuse our own code**: Part 2 `imgfile.c` (RAW / PGM / PPM, 8 / 16 bpp, byte order) compiled from `../Part2`, and the trab1 adaptive binary range coder | Tested code; "from scratch" means no external libraries |
 | L3 | **PSNR definition = `img_cmp`**: peak = 2^bpp − 1, one MSE over all samples (all channels together) | The tool we report with; the target and the measurement must agree |
-| L4 | **Colour (PPM): ICT** (JPEG 2000 YCbCr), no subsampling, **component weights** = squared norm of each column of the inverse matrix (Y 3.000, Cb 3.258, Cr 2.476), so the rate control works on real RGB error. Grayscale / RAW: no transform | ICT is not orthonormal; without weights the step search would optimise the wrong error |
+| L4 | ~~ICT~~ → **changed in M4 to a per-image KLT** (X3: −6.4 % ppm, −3.1 % palette against ICT). Originally: **Colour (PPM): ICT** (JPEG 2000 YCbCr), no subsampling, **component weights** = squared norm of each column of the inverse matrix (Y 3.000, Cb 3.258, Cr 2.476), so the rate control works on real RGB error. Grayscale / RAW: no transform | ICT is not orthonormal; without weights the step search would optimise the wrong error |
 | L5 | **Transform: CDF 9/7, float lifting**, symmetric extension, any size (odd, 1-pixel). 5/3 is implemented only to be measured once | 9/7 is the PSNR choice for natural images; the 5/3 run decides if it ever wins (then reconsider) |
 | L6 | **Levels: rule from the image size** (fixed in code), justified by an experiment | No per-image search; cheap |
-| L7 | **Quantization: one global step Δ**, per subband Δ_b = Δ / sqrt(G_b · w_c) (G_b = synthesis energy of the subband, w_c = colour weight). Encoder rounding offset R (dead zone, start 0.4 as in audio); decoder reconstruction offset (centroid) | Every coefficient then costs the same MSE per unit of step, the image analogue of "one step + Parseval" in the audio codec |
+| L7 | **Quantization: one global step Δ**, per subband Δ_b = Δ / sqrt(G_b · w_c) (G_b = synthesis energy of the subband, w_c = colour weight). Encoder rounding offset R (dead zone, start 0.4 as in audio; **M4: 0.30**, X4); decoder reconstruction offset (centroid) | Every coefficient then costs the same MSE per unit of step, the image analogue of "one step + Parseval" in the audio codec |
 | L8 | **Coefficient coding: one pass per coefficient**, binarized as zero flag / sign / unary magnitude / Exp-Golomb escape (as in audio). Contexts from already-coded neighbours in the same subband **and the parent coefficient** in the coarser subband; cheap skipping of all-zero regions | One pass instead of ~3 per bitplane; inter-scale context is what makes wavelet coders competitive |
 | L9 | **Entropy coder adaptation: fixed shift and counter-based (adaptive rate) both implemented**, compile-time switch, keep the better (experiment) | Counter-based learns faster from a cold start; measure it |
 | L10 | **`-q` → target PSNR**, linear in dB between P_min and P_max. P_max = rounding ceiling − 9 dB, ceiling = 10·log10(12 · peak²) (8-bit: ≈ 50 dB, RMS error ≈ 0.8: visually perfect but never near lossless). P_min per bit depth chosen on the dataset so that q = 1 gives ≈ 0.1–0.2 bpp; the 16-bit range is measured on raw16 before it is fixed | Same q behaves sensibly for 8 and 16 bit; q = 100 never approaches lossless |
@@ -38,20 +38,12 @@ photos), `palette` (23 Kodak `.256` + `arial.ppm`, reported separately), `raw16`
 | M1 | I/O, colour, DWT round trip, quantize → dequantize → PSNR (no coding), entropy estimate | DWT reconstruction error < 1e-3 on all sizes; estimated PSNR ≈ real PSNR |
 | M2 | Context coder + decoder | encode → decode works on every image (**done**: `test_roundtrip.py`, also under sanitizers) |
 | M3 | Rate control, `-q` mapping, reconstruction offset | achieved PSNR ≥ target, within 0.1 dB (**done**: never below, ≤ 0.03 dB above on 168 runs; see M3 below) |
-| M4 | Experiments + benchmarks vs JPEG, JPEG 2000, JPEG XL | numbers final |
+| M4 | Experiments + benchmarks vs JPEG, JPEG 2000, JPEG XL | numbers final (**done**: see M4 below, `results/`) |
 | — | Report | submitted |
 
-## Open (experiments)
+## Experiments
 
-| # | Question | Experiment |
-|---|---|---|
-| X1 | 9/7 vs 5/3 | both on all groups, BD-rate |
-| X2 | Number of levels | 3..7 on all groups |
-| X3 | ICT vs per-image KLT vs none (PPM) | BD-rate on ppm natural |
-| X4 | Encoder rounding offset R | 0.3..0.5 |
-| X6 | Contexts | none / neighbours / + parent / + luma for chroma / zero blocks (`-DCTX_FLAGS=`, bits 0–3) |
-| X7 | Coder adaptation | fixed shift 4, 5, 6 vs counter-based (`-DADAPT_COUNTER=`, `-DPROB_SHIFT=`) |
-| X9 | Sign coding | direct bit (now) vs context from neighbour signs |
+All settled in M4 (section M4 below, `experiments.py`).
 
 ## M2 – coefficient coder and file format (2026-11-30)
 
@@ -95,3 +87,80 @@ Median bpp per q:
 | 100 | 2.77 | 9.72 | 7.38 | 4.29 |
 
 Time / memory (16 threads): peppers 512² colour 0.18–0.40 s encode, 0.06–0.08 s decode, 16 MB; 4200×2154 16-bit ≈ 1.1 s encode, 0.3 s decode, 150 MB.
+
+## M4 – experiments (2026-11-30)
+
+`python3 experiments.py ../ImageFiles all`: every variant encodes every image at
+the same target PSNRs (28, 32, …, 48 dB; raw16 + 48.16) with the rate control,
+and is compared with the defaults by BD-rate (Bjøntegaard, cubic fit of log
+rate against PSNR; negative = fewer bits at equal PSNR), mean per group.
+Groups: pgm8 (7), ppm natural (11), palette (23 Kodak `.256` + arial, all ≤ 256
+colours), raw16 (4). Two rounds: the first against the M3 codec, then the
+winners became the defaults and X3, X4, X9 were run again on top of them
+(numbers below are from the second round where there is one).
+
+| # | Question | Result (BD-rate, mean of the four groups unless noted) | Decision |
+|---|---|---|---|
+| X1 | 9/7 vs 5/3 | 5/3: +6.8 pgm8, +5.2 ppm, +4.4 palette, +1.5 raw16 (+4.5 %) | **9/7** (L5 confirmed) |
+| X2 | Levels | fixed 3: +1.0 %; 4: −0.07; 5: −0.03; 6: +0.15; 7: +0.24. Only raw16 likes fewer levels (3: −1.2 %, 4 images) | **keep the rule** (≤ 32 px low band, ≤ 6 levels): within 0.1 % of the best fixed choice (L6 confirmed) |
+| X3 | Colour (ppm, palette) | ICT: +6.4 ppm, +3.1 palette; no transform: +21 ppm, +63 palette (against KLT) | **per-image KLT** (L4 changed). PSNR is measured in RGB, where an orthonormal transform needs no weights and the per-image axes decorrelate better than the fixed YCbCr. Cost: 36 bytes of matrix |
+| X4 | Rounding offset R | 0.15: +0.55; 0.20: +0.18; 0.25: −0.09; **0.30: −0.25**; 0.35: −0.24; 0.45: +0.52; 0.50: +1.42 (against 0.40) | **R = 0.30**: flat optimum 0.30–0.35, 0.30 best on the colour groups. The per-band θ (R1) moves the reconstruction to the centroid, so a wider dead zone costs little distortion |
+| X6 | Contexts | none: +14.1 %; neighbours only: +2.3; + parent: +1.2; + luma: +0.7 (= no zero blocks); all but parent: +0.9 | **all four** (CTX_FLAGS 15) |
+| X7 | Adaptation | counter, final shift 5: +0.54; 7: −0.08; fixed shift 4: +2.2, 5: +0.92, 6: +0.89 | **counter, final shift 6** (L9; shift 7 is within noise) |
+| X9 | Sign coding | direct bit: +2.3 pgm8, +2.1 ppm, +2.2 palette, +0.5 raw16 (+1.8 %) against contexts | **neighbour-sign contexts** (SIGN_CTX 1) |
+
+All M4 changes together against the M3 codec (KLT, sign contexts; before R):
+−2.3 % pgm8, −8.7 % ppm, −5.4 % palette, −0.5 % raw16. R = 0.30 adds ≈ −0.25 %.
+
+Bug found by the new KLT tests: images with both sides ≤ 32 px (0 wavelet
+levels) decoded to flat grey: the gain table had no entry for level 0 (read
+as 0, so the step was infinite). Fixed (gain 1); `test_dwt` checks level 0 and
+the round-trip test now also requires PSNR ≥ 35 dB for steps ≤ 4 on 8-bit
+data. No dataset image is that small, so the experiments are unaffected.
+
+## M4 – speed (2026-11-30)
+
+| # | Decision | Reason |
+|---|---|---|
+| T1 | **At most 4 threads by default** (`LOSSY_THREADS`; `OMP_NUM_THREADS` overrides) | Test machine: Core Ultra 7 255H, 16 cores, hybrid (P / E / low-power E). Peppers encode: 1 thread 0.30 s, 16 threads 0.28 s, 4 threads 0.13 s; 4 MP raw16: 1.06 / 1.12 / 0.54 s. With 16, each small parallel region waits for the slowest cores and idle threads spin through the serial entropy coding. Output identical for any count (R3) |
+| R5 | **Rate-control search: secant instead of bisection.** PSNR falls ~20 dB per decade of step: that gives the next step until the target is bracketed, then regula falsi on log(step) (bisection every third round), stop within 0.005 dB of the (bias-corrected) target; each correction round starts from the last step | 24-round bisections (×5 corrections) made ~30–150 coefficient passes; now 7–23. Peppers 38 dB: 0.28 s → 0.06 s (4 threads). Accuracy unchanged: 230 runs, never below target, mean 0.006 dB above, max 0.03 |
+| R6 | **PSNR of the real decode summed in integers** | A double OpenMP reduction depends on the thread count; the rate control compares it with the target |
+
+## M4 – benchmark against the JPEG family (2026-11-30)
+
+`python3 benchmark.py ../ImageFiles` (tables: `results/benchmark.md`; every R-D
+point: `results/bench_points.csv`). All codecs decoded back and measured with
+the `img_cmp` PSNR. JPEG = libjpeg-turbo 2.1.5 `cjpeg -optimize` (4:2:0 default,
+and 4:4:4); JPEG 2000 = OpenJPEG 2.5.4 `opj_compress -I` (9/7) at 13 rates;
+JPEG XL = libjxl 0.11.1 `cjxl -d` (effort 7; on 16 bits distances down to 0.01,
+since its lossy mode saturates near 84 dB). Ours: `-p` 26…50 dB.
+
+BD-rate against JPEG 2000 (%, negative = fewer bits at equal PSNR, 28–48 dB;
+raw16 76–96 dB):
+
+| codec | pgm8 | ppm | palette | raw16 |
+|---|---|---|---|---|
+| **ours** | **−7.5** | **−14.2** | **−9.9** | **−8.2** |
+| JPEG XL | +0.5 | +50.4 | +33.2 | −7.2 |
+| JPEG 4:4:4 | +44.7 | +69.0 | +69.2 | – |
+| JPEG 4:2:0 | +44.7 | +179.3 (10/11 images) | +79.8 | – |
+
+Best rate–distortion on every group. JPEG XL optimises perceptual quality (XYB),
+not RGB PSNR, which explains its colour numbers; on raw16 its curve only
+reaches ~84 dB, so its BD-rate there covers the lower part of the range only.
+
+Time (s per megapixel, single thread, at ~38 dB) and peak memory:
+
+| codec | encode pgm8 / ppm / raw16 | decode pgm8 / ppm / raw16 | memory (enc, MB, ppm / raw16) |
+|---|---|---|---|
+| ours | 0.15 / 0.46 / 0.13 | 0.09 / 0.17 / 0.05 | 40 / 141 |
+| ours, 4 threads (default) | 0.11 / 0.28 / 0.07 | 0.08 / 0.16 / 0.05 | 40 / 143 |
+| JPEG 2000 | 0.08 / 0.23 / 0.12 | 0.04 / 0.11 / 0.08 | 22 / 71 |
+| JPEG XL | 0.35 / 0.34 / 0.33 | 0.03 / 0.04 / 0.02 | 66 / 258 |
+| JPEG | 0.01 / 0.02 / – | 0.01 / 0.01 / – | 5 / – |
+
+Our encoder costs about 2× JPEG 2000 single-threaded (the rate control's real
+decodes and estimates), about the same as JPEG XL; the decoder is ~1.5× JPEG
+2000, dominated by the serial context decoding (one stream, L12). Memory ≈ 16
+bytes per sample at encode (coefficients, quantized values, reconstruction,
+output), 2× JPEG 2000, below JPEG XL.

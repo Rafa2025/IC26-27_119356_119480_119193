@@ -5,9 +5,11 @@
  *  1. first guess from the uniform-noise model: every unit of step costs the
  *     same image error (quant.h), so MSE ~ step^2 / 12 and
  *         s0 = sqrt(12 * peak^2 / 10^(P/10))
- *  2. bracket [lo, hi] around the answer, starting at s0/8 .. s0*8, and
- *     bisect on log(step), 24 rounds; the PSNR of each candidate is
- *     estimated from the coefficients, no inverse transform:
+ *  2. search on the estimate: PSNR falls ~20 dB per decade of step, which
+ *     gives the next step until the target is bracketed, then regula falsi on
+ *     log(step) (bisection every third round); stop when the estimate is in
+ *     [target, target + 0.005 dB). Typically 3-6 estimates. The PSNR of each
+ *     candidate is estimated from the coefficients, no inverse transform:
  *         SE = sum over components c and bands b of G_b * w_c * band_se
  *     with the per-band reconstruction offset the encoder will send, and
  *     corrected for the decoder's rounding of its output to integers
@@ -15,7 +17,7 @@
  *     PSNR with the caller's reconstruction (the decoder's own code). The
  *     estimate's error depends on the image (colour transform, clipping,
  *     non-orthogonal filter: up to ~0.5 dB), so: bias = real - estimate at
- *     that step, search again for target - bias, measure again; at most 5
+ *     that step, search again (from the last step) for target - bias, measure again; at most 5
  *     real decodes, stop when the real PSNR is within 0.03 dB above the
  *     target. The largest step that reached the target wins; if it is still
  *     more than 0.03 dB above (the PSNR jumps with the step), up to 4 real
@@ -41,6 +43,7 @@ typedef struct {
     double *rowbuf;          /* 4 * rows doubles of scratch */
     RealPsnrFn real_psnr;
     void *ctx;
+    int *estimates;          /* if not NULL: counts the estimate passes */
 } RateCtl;
 
 /* PSNR estimated from the coefficients at this step. */

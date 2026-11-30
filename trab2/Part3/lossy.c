@@ -2,6 +2,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "coefcoder.h"
 #include "dwt.h"
@@ -14,7 +17,17 @@
 
 void lossy_defaults(LossyParams *p)
 {
-    *p = (LossyParams){0, 0, 0.4f, THETA_AUTO, -1, FILTER_97, COLOUR_ICT};
+    *p = (LossyParams){0, 0, 0.3f, THETA_AUTO, -1, FILTER_97, COLOUR_KLT};
+}
+
+void lossy_default_threads(void)
+{
+#ifdef _OPENMP
+    if (!getenv("OMP_NUM_THREADS")) {
+        int n = omp_get_num_procs();
+        omp_set_num_threads(n < LOSSY_THREADS ? n : LOSSY_THREADS);
+    }
+#endif
 }
 
 static int fail(char *err, const char *msg)
@@ -196,13 +209,18 @@ int lossy_encode(const Image *im, const LossyParams *p, FILE *f, LossyStats *st,
     uint64_t ns = (uint64_t)npix * nc;
     if (alloc_q(q, nc, npix)) goto oom;
     if (planes_alloc(&rec, h, w, nc, colour, im->maxval)) goto oom;
+    memcpy(rec.klt, P.klt, sizeof rec.klt);
+    float klt[3][3];
+    memcpy(klt, P.klt, sizeof klt);
     if (!(out = malloc(ns * sizeof *out))) goto oom;
     if (!(rowbuf = malloc(4 * (size_t)h * sizeof *rowbuf))) goto oom;
     if (cc_init(&cc, &L)) goto oom;
 
     Trial t = {im, &L, P.c, p->R, p->theta, q, cc.theta, &rec, out, rowbuf, 0, 0};
     RateCtl rcl = {&L, P.c, p->R, p->theta, (double)((1u << im->bpp) - 1), p->target_db,
-                   0, 0, rowbuf, trial_psnr, &t};
+                   0, 0, rowbuf, trial_psnr, &t, NULL};
+    int estimates = 0;
+    rcl.estimates = &estimates;
     rcl.min_step = rcl.peak * 1e-6;
     rcl.max_step = rcl.peak * 64;
     double step, psnr;
@@ -235,6 +253,11 @@ int lossy_encode(const Image *im, const LossyParams *p, FILE *f, LossyStats *st,
     put_f32(hdr + 24, (float)step);
     put_u32(hdr + 28, samples_crc(out, ns));
     if (fwrite(hdr, 1, sizeof hdr, f) != sizeof hdr) { fail(err, "write error"); goto done; }
+    if (colour == COLOUR_KLT) {
+        uint8_t mb[KLT_BYTES];
+        for (int k = 0; k < 9; k++) put_f32(mb + 4 * k, klt[k / 3][k % 3]);
+        if (fwrite(mb, 1, sizeof mb, f) != sizeof mb) { fail(err, "write error"); goto done; }
+    }
 
     if (!(e = malloc(sizeof *e))) goto oom;
     rc_enc_init(e, f);
@@ -242,13 +265,14 @@ int lossy_encode(const Image *im, const LossyParams *p, FILE *f, LossyStats *st,
     if (rc_enc_finish(e)) { fail(err, "write error"); goto done; }
 
     if (st) {
-        st->bytes = LOSSY_HEADER + rc_enc_bytes(e);
+        st->bytes = LOSSY_HEADER + (colour == COLOUR_KLT ? KLT_BYTES : 0) + rc_enc_bytes(e);
         st->bpp = 8.0 * (double)st->bytes / (double)npix;
         st->psnr = psnr;
         st->step = step;
         st->est_db = est;
         st->levels = levels;
         st->decodes = t.decodes;
+        st->estimates = estimates - 1;   /* not the one for the report */
     }
     rc = 0;
     goto done;
@@ -282,7 +306,19 @@ int lossy_decode(const uint8_t *data, size_t n, Image *im, char *err)
     if (bpp != 8 && bpp != 16) return fail(err, "damaged header (bpp)");
     if (be > 1 || (kind != KIND_RAW && !be)) return fail(err, "damaged header (byte order)");
     if (nc != (kind == KIND_PPM ? 3 : 1)) return fail(err, "damaged header (channels)");
-    if (colour != COLOUR_NONE && (colour != COLOUR_ICT || nc != 3)) return fail(err, "damaged header (colour)");
+    if (colour != COLOUR_NONE && ((colour != COLOUR_ICT && colour != COLOUR_KLT) || nc != 3))
+        return fail(err, "damaged header (colour)");
+    size_t off = LOSSY_HEADER;
+    float klt[3][3] = {{0}};
+    if (colour == COLOUR_KLT) {
+        if (n < LOSSY_HEADER + KLT_BYTES) return fail(err, "damaged header (colour matrix)");
+        for (int k = 0; k < 9; k++) {
+            klt[k / 3][k % 3] = get_f32(data + LOSSY_HEADER + 4 * k);
+            if (!isfinite(klt[k / 3][k % 3]) || fabsf(klt[k / 3][k % 3]) > 1.001f)
+                return fail(err, "damaged header (colour matrix)");
+        }
+        off += KLT_BYTES;
+    }
     if (filter != FILTER_97 && filter != FILTER_53) return fail(err, "damaged header (filter)");
     if (rows == 0 || cols == 0 || rows > (1u << 24) || cols > (1u << 24)) return fail(err, "damaged header (size)");
     if (levels > dwt_max_levels((int)cols, (int)rows)) return fail(err, "damaged header (levels)");
@@ -303,9 +339,10 @@ int lossy_decode(const uint8_t *data, size_t n, Image *im, char *err)
     layout_init(&L, h, w, nc, colour, levels, filter);
 
     if (alloc_q(q, nc, npix) || cc_init(&cc, &L)) goto oom;
-    rc_dec_init(&d, data + LOSSY_HEADER, n - LOSSY_HEADER);
+    rc_dec_init(&d, data + off, n - off);
     if (cc_decode(&cc, &d, q) || rc_dec_finish(&d)) { fail(err, "damaged or truncated compressed data"); goto done; }
     if (planes_alloc(&rec, h, w, nc, colour, maxval)) goto oom;
+    memcpy(rec.klt, klt, sizeof klt);
     reconstruct(&L, q, step, (const int (*)[3 * DWT_MAX_LEVELS + 1])cc.theta, &rec);
     cc_free(&cc);
     free_q(q);

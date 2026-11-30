@@ -138,6 +138,10 @@ def roundtrip(b, src, tmp, args=(), label=None):
     p = psnr(a, d, fa["bpp"])
     ok &= check(label, p == psnr_enc or abs(p - psnr_enc) < 2e-4,
                 f"decoded PSNR {p:.4f} != encoder's {psnr_enc:.4f}")
+    # sanity: a small step on 8-bit data must give a good image (catches a
+    # codec that decodes consistently but wrongly)
+    if "-s" in args and float(args[args.index("-s") + 1]) <= 4 and fa["bpp"] == 8 and "above maxval" not in label:
+        ok &= check(label, p >= 35, f"PSNR {p:.2f} with step <= 4")
     if target is not None:
         # the target is printed with 4 decimals
         ok &= check(label, p >= target - 5e-5, f"PSNR {p:.4f} below the target {target:.4f}")
@@ -221,6 +225,13 @@ def synthetic(b, tmp):
         ("ppm 8-bit 129x77", col, ["-s", "4"]),
         ("ppm 16-bit", pnm("P6", 31, 45, 65535, smooth(31, 45, 65535, 3)), ["-s", "300"]),
         ("ppm -c none", col, ["-s", "4", "-c", "none"]),
+        ("ppm -c ict", col, ["-q", "60", "-c", "ict"]),
+        ("ppm gray, R = G = B (KLT: covariance of rank 1)",
+         pnm("P6", 64, 48, 255, bytes(v for v in smooth(64, 48, 255) for _ in range(3))), ["-q", "60"]),
+        ("ppm one colour (KLT: zero covariance)", pnm("P6", 30, 20, 255, bytes([200, 30, 90]) * 600), ["-q", "60"]),
+        ("ppm two channels equal (KLT: rank 2)",
+         pnm("P6", 64, 48, 255, bytes(x for v, u in zip(smooth(64, 48, 255), smooth(48, 64, 255)) for x in (v, v, u))),
+         ["-q", "60"]),
         ("pgm header with comments", pnm("P5", 9, 7, 255, smooth(9, 7, 255),
                                          header=b"P5 # first\n#another\n9 7 # size\n255\n"), ["-s", "2"]),
         ("pgm extra bytes after the pixels", pnm("P5", 10, 10, 255, smooth(10, 10, 255),

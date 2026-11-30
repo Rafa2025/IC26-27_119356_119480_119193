@@ -8,7 +8,7 @@
  *   6  u8  bpp         8 or 16
  *   7  u8  big_endian  byte order of 16-bit RAW samples
  *   8  u8  channels    1 or 3
- *   9  u8  colour      COLOUR_NONE / COLOUR_ICT
+ *   9  u8  colour      COLOUR_NONE / COLOUR_ICT / COLOUR_KLT (then 36 bytes of matrix follow)
  *  10  u8  filter      FILTER_97 / FILTER_53
  *  11  u8  levels      wavelet levels
  *  12  u32 rows
@@ -33,6 +33,7 @@
 #include "imgfile.h"
 
 #define LOSSY_HEADER 32
+#define KLT_BYTES    36     /* COLOUR_KLT only: the 3x3 matrix as float32, row by row, after the header */
 
 /* Quality 1..100 -> target PSNR (decision L10), linear in dB between
    P_min = 28 + 20 log10(peak / 255) at q = 1 and P_max = 10 log10(12 peak^2) - 9
@@ -47,7 +48,7 @@ typedef struct {
     int    theta;      /* THETA_AUTO (per-band centroid) or a forced offset code (quant.h) */
     int    levels;     /* -1 = default for the image size */
     int    filter;     /* FILTER_97 / FILTER_53 */
-    int    colour;     /* COLOUR_ICT / COLOUR_NONE (colour images only) */
+    int    colour;     /* COLOUR_ICT / COLOUR_KLT / COLOUR_NONE (colour images only) */
 } LossyParams;
 
 typedef struct {
@@ -58,9 +59,16 @@ typedef struct {
     double   est_db;   /* PSNR estimated from the coefficients at that step */
     int      levels;
     int      decodes;  /* real reconstructions made by the rate control */
+    int      estimates;/* coefficient-domain estimates made by the rate control */
 } LossyStats;
 
 void lossy_defaults(LossyParams *p);
+
+/* Use at most LOSSY_THREADS threads unless OMP_NUM_THREADS is set (decision
+   T1: on the 16-core hybrid test machine 4 threads are fastest; more only
+   wait for the slow cores and spin). Same output for any thread count. */
+#define LOSSY_THREADS 4
+void lossy_default_threads(void);
 
 /* Compress im into f. st may be NULL. Returns 0 or -1 (err filled). */
 int lossy_encode(const Image *im, const LossyParams *p, FILE *f, LossyStats *st, char *err);

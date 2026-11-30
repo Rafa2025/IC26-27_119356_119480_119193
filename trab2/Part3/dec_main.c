@@ -17,6 +17,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: img_lossy_dec compressed output\n");
         return 2;
     }
+    lossy_default_threads();
     char err[ERRLEN];
     size_t n;
     uint8_t *data = read_all(argv[1], &n, err);

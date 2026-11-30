@@ -247,6 +247,7 @@ static void compute_gains(int filter)
     const Lifting *L = &LIFT[filter];
     float *x = malloc((size_t)GAIN_N * sizeof *x), *tmp = malloc((size_t)GAIN_N * sizeof *tmp);
     if (!x || !tmp) abort();
+    g1[filter][0][0] = g1[filter][0][1] = 1.0;   /* level 0 = no transform (the LL band of 0 levels) */
     for (int level = 1; level <= DWT_MAX_LEVELS; level++) {
         int lo_len = GAIN_N >> level;                  /* GAIN_N is a power of two */
         for (int hi = 0; hi <= 1; hi++) {

@@ -7,3 +7,5 @@ san/
 test_*
 !test_*.c
 !test_*.py
+# experiment builds, cache and tables (experiments.py)
+exp/

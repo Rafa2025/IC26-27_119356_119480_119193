@@ -34,11 +34,11 @@ static inline uint8_t cap(uint64_t a) { return a > CC_MAG_CAP ? CC_MAG_CAP : (ui
  * Code one value v (encoder) or return the decoded one. See coefcoder.h for
  * the binarization. |v| <= 2^32 + 13 by construction of the escape code.
  */
-static int64_t io_value(Io *io, ModelSet *S, int nc, int pc, int64_t v)
+static int64_t io_value(Io *io, ModelSet *S, int nc, int pc, Prob *sp, int64_t v)
 {
     uint64_t a = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
     if (!io_bit(io, &S->z[nc][pc], a != 0)) return 0;
-    int neg = (int)io_direct(io, v < 0, 1);
+    int neg = sp ? io_bit(io, sp, v < 0) : (int)io_direct(io, v < 0, 1);
     uint64_t m = 1;
     for (int i = 0; i < CC_NUNARY; i++) {
         if (!io_bit(io, &S->u[nc][i], a > m)) goto done;
@@ -115,7 +115,7 @@ static int code_ll(CoefCoder *cc, Io *io, ModelSet *S, const Band *B, int32_t *q
                 pred = c >= mx ? mn : c <= mn ? mx : a + b - c;
             }
             int pc = lm && lm[i] ? 3 : 0;
-            int64_t r = io_value(io, S, nctx_of(mg, w, B, x, y), pc, (int64_t)q[i] - pred);
+            int64_t r = io_value(io, S, nctx_of(mg, w, B, x, y), pc, NULL, (int64_t)q[i] - pred);
             int64_t v = pred + r;
             if (v > QUANT_MAX || v < -QUANT_MAX) return -1;
             q[i] = (int32_t)v;
@@ -129,7 +129,7 @@ static int code_ll(CoefCoder *cc, Io *io, ModelSet *S, const Band *B, int32_t *q
    whole row, then its coefficients line by line (skipping zero blocks), so
    every neighbour above and to the left is known when a coefficient is coded. */
 static int code_detail(CoefCoder *cc, Io *io, ModelSet *S, const Band *B, const Band *P,
-                       int32_t *q, uint8_t *mg, const uint8_t *lm)
+                       int32_t *q, uint8_t *mg, const uint8_t *lm, int8_t *sg)
 {
     int w = cc->L->cols;
     int bw = (B->w + CC_ZB - 1) / CC_ZB, bh = (B->h + CC_ZB - 1) / CC_ZB;
@@ -179,8 +179,18 @@ static int code_detail(CoefCoder *cc, Io *io, ModelSet *S, const Band *B, const 
                     pc = pm > 2 ? 2 : pm;
                 }
                 if (lm && lm[i]) pc += 3;
-                int64_t v = io_value(io, S, nctx_of(mg, w, B, x, y), pc, q[i]);
+                Prob *sp = NULL;
+#if SIGN_CTX
+                int sl = xl > 0 ? sg[i - 1] : 0, su = yl > 0 ? sg[i - w] : 0;
+                sp = &S->sg[B->orient][(sl + 1) * 3 + su + 1];
+#endif
+                int64_t v = io_value(io, S, nctx_of(mg, w, B, x, y), pc, sp, q[i]);
                 if (v > QUANT_MAX || v < -QUANT_MAX) return -1;
+#if SIGN_CTX
+                sg[i] = (int8_t)(v > 0) - (int8_t)(v < 0);
+#else
+                (void)sg;
+#endif
                 q[i] = (int32_t)v;
                 mg[i] = cap(v < 0 ? -(uint64_t)v : (uint64_t)v);
             }
@@ -204,7 +214,7 @@ static int code_all(CoefCoder *cc, Io *io, int32_t *const q[3])
             ModelSet *S = &cc->set[chroma][band_group(B)];
             int r = B->orient == BAND_LL
                   ? code_ll(cc, io, S, B, q[c], cc->mag[c], lm)
-                  : code_detail(cc, io, S, B, band_parent(L, B), q[c], cc->mag[c], lm);
+                  : code_detail(cc, io, S, B, band_parent(L, B), q[c], cc->mag[c], lm, cc->sgn[c]);
             if (r) return -1;
             /* the band's reconstruction offset, if it has a non-zero value */
             int nz = 0;
@@ -226,7 +236,8 @@ int cc_init(CoefCoder *cc, const Layout *L)
     rc_prob_init((Prob *)cc->set, sizeof cc->set / sizeof(Prob));
     size_t n = (size_t)L->rows * L->cols;
     for (int c = 0; c < L->nc; c++)
-        if (!(cc->mag[c] = calloc(n ? n : 1, 1))) { cc_free(cc); return -1; }
+        if (!(cc->mag[c] = calloc(n ? n : 1, 1))
+            || (SIGN_CTX && !(cc->sgn[c] = calloc(n ? n : 1, 1)))) { cc_free(cc); return -1; }
     size_t nb = (size_t)((L->cols + CC_ZB - 1) / CC_ZB) * ((L->rows + CC_ZB - 1) / CC_ZB);
     if (!(cc->blk = calloc(nb ? nb : 1, 1))) { cc_free(cc); return -1; }
     return 0;
@@ -236,7 +247,9 @@ void cc_free(CoefCoder *cc)
 {
     for (int c = 0; c < 3; c++) {
         free(cc->mag[c]);
+        free(cc->sgn[c]);
         cc->mag[c] = NULL;
+        cc->sgn[c] = NULL;
     }
     free(cc->blk);
     cc->blk = NULL;
