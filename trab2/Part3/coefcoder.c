@@ -206,6 +206,13 @@ static int code_all(CoefCoder *cc, Io *io, int32_t *const q[3])
                   ? code_ll(cc, io, S, B, q[c], cc->mag[c], lm)
                   : code_detail(cc, io, S, B, band_parent(L, B), q[c], cc->mag[c], lm);
             if (r) return -1;
+            /* the band's reconstruction offset, if it has a non-zero value */
+            int nz = 0;
+            for (int y = B->y0; y < B->y0 + B->h && !nz; y++)
+                for (int x = B->x0; x < B->x0 + B->w; x++)
+                    if (q[c][(size_t)y * L->cols + x]) { nz = 1; break; }
+            if (nz) cc->theta[c][b] = (int)io_direct(io, (uint32_t)(cc->theta[c][b] + 128) & 0xFF, 8) - 128;
+            else cc->theta[c][b] = 0;
         }
     }
     return 0;

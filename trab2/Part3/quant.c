@@ -25,3 +25,34 @@ int default_levels(int w, int h)
     }
     return l;
 }
+
+void band_quant(const float *src, int32_t *dst, int w, const Band *B, float step_b, float R,
+                double *rowbuf, BandStats *st)
+{
+    float inv = 1.0f / step_b;
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < B->h; r++) {
+        size_t i0 = (size_t)(B->y0 + r) * w + B->x0;
+        double z = 0, n = 0, sd = 0, sd2 = 0;
+        for (int x = 0; x < B->w; x++) {
+            float v = src[i0 + x];
+            int32_t q = quant_one(v, inv, R);
+            if (dst) dst[i0 + x] = q;
+            if (!q) {
+                z += (double)v * v;
+            } else {
+                double d = (double)fabsf(v) / step_b - fabs((double)q);
+                n++;
+                sd += d;
+                sd2 += d * d;
+            }
+        }
+        double *o = rowbuf + 4 * (size_t)r;
+        o[0] = z; o[1] = n; o[2] = sd; o[3] = sd2;
+    }
+    *st = (BandStats){0, 0, 0, 0};
+    for (int r = 0; r < B->h; r++) {
+        const double *o = rowbuf + 4 * (size_t)r;
+        st->zero_se += o[0]; st->n += o[1]; st->sd += o[2]; st->sd2 += o[3];
+    }
+}

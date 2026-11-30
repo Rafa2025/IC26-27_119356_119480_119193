@@ -10,11 +10,11 @@ For every encode, the decoded file must
   - have the format of the original (PGM/PPM/RAW, size, maxval, byte order;
     nothing after the pixels),
   - have exactly the PSNR the encoder reported (-v): the decoder rebuilds the
-    image the encoder measured, bit for bit in practice,
-  - and, for real images, be above a sanity floor.
+    image the encoder measured,
+  - and, with -q / -p, reach the target PSNR (rate control).
 
 Three groups of tests:
-  1. every image in the folder at two steps (.gz unzipped; RAW sizes from the name)
+  1. every image in the folder at q = 25 and q = 75 (.gz unzipped; RAW sizes from the name)
   2. synthetic edge cases: tiny / odd sizes, maxval 1 and 4095, 16-bit RAW in both
      byte orders, extra bytes, every option, huge and tiny steps
   3. bad input: bad options, truncated / damaged compressed files: exit 1 and no
@@ -108,7 +108,7 @@ def raw_tuple(args):
 
 
 # ------------------------------------------------------------------ round trip
-def roundtrip(b, src, tmp, args=(), label=None, floor=None):
+def roundtrip(b, src, tmp, args=(), label=None):
     label = label or os.path.basename(src)
     comp, out = os.path.join(tmp, "c.icw"), os.path.join(tmp, "out")
     for f in (comp, out):
@@ -119,6 +119,8 @@ def roundtrip(b, src, tmp, args=(), label=None, floor=None):
         return None
     m = re.search(r"PSNR (\S+) dB", so)
     psnr_enc = float(m[1])
+    m = re.search(r"^target (\S+) dB", so)
+    target = float(m[1]) if m else None
     rc, err, _, td = run([b["dec"], comp, out])
     if not check(label, rc == 0, f"decoder exit {rc}: {err}"):
         return None
@@ -136,8 +138,9 @@ def roundtrip(b, src, tmp, args=(), label=None, floor=None):
     p = psnr(a, d, fa["bpp"])
     ok &= check(label, p == psnr_enc or abs(p - psnr_enc) < 2e-4,
                 f"decoded PSNR {p:.4f} != encoder's {psnr_enc:.4f}")
-    if floor is not None:
-        ok &= check(label, p >= floor, f"PSNR {p:.2f} below {floor}")
+    if target is not None:
+        # the target is printed with 4 decimals
+        ok &= check(label, p >= target - 5e-5, f"PSNR {p:.4f} below the target {target:.4f}")
     npix = fa["rows"] * fa["cols"]
     return os.path.getsize(comp) * 8 / npix, p, te, td
 
@@ -157,8 +160,8 @@ def raw_args(path):
 def real_images(b, folder, tmp, quick):
     files = sorted(os.path.join(d, f) for d, _, fs in os.walk(folder) for f in fs
                    if f.endswith((".pgm", ".ppm", ".raw", ".gz")))
-    print(f"1. {len(files)} images from {folder}, 2 steps each")
-    print(f"   {'image':44s} {'step':>6s} {'bpp':>7s} {'PSNR':>7s} {'enc s':>6s} {'dec s':>6s}")
+    print(f"1. {len(files)} images from {folder}, q = 25 and 75")
+    print(f"   {'image':44s} {'q':>6s} {'bpp':>7s} {'PSNR':>7s} {'enc s':>6s} {'dec s':>6s}")
     n = 0
     for f in files:
         if quick and os.path.getsize(f) > 3 << 20:
@@ -172,13 +175,11 @@ def real_images(b, folder, tmp, quick):
         if args is None:
             check(os.path.basename(f), False, "cannot get RAW size from the file name")
             continue
-        scale = 256 if "16" in args else 1       # same relative step for 16-bit images
-        for step, floor in ((4, 40), (24, 25)):
-            s = step * scale
-            r = roundtrip(b, src, tmp, ["-s", str(s), *args], os.path.basename(f), floor)
+        for q in (25, 75):
+            r = roundtrip(b, src, tmp, ["-q", str(q), *args], os.path.basename(f))
             if r:
                 n += 1
-                print(f"   {os.path.basename(f)[:44]:44s} {s:6g} {r[0]:7.4f} {r[1]:7.2f} {r[2]:6.2f} {r[3]:6.2f}")
+                print(f"   {os.path.basename(f)[:44]:44s} {q:6d} {r[0]:7.4f} {r[1]:7.2f} {r[2]:6.2f} {r[3]:6.2f}")
     print(f"   {n} round trips done")
 
 
@@ -235,7 +236,16 @@ def synthetic(b, tmp):
         ("-l 6 (max for 129x77)", sm, ["-s", "4", "-l", "6"]),
         ("-f 53", col, ["-s", "4", "-f", "53"]),
         ("-R 0.5 -T 0.3", col, ["-s", "4", "-R", "0.5", "-T", "0.3"]),
-        ("-R 0 -T 0.99", col, ["-s", "4", "-R", "0", "-T", "0.99"]),
+        ("-R 0 -T -0.5", col, ["-s", "4", "-R", "0", "-T", "-0.5"]),
+        ("-q 1", col, ["-q", "1"]),
+        ("-q 100", col, ["-q", "100"]),
+        ("-q 100, 16-bit", pnm("P6", 31, 45, 65535, smooth(31, 45, 65535, 3)), ["-q", "100"]),
+        ("-p 40", col, ["-p", "40"]),
+        ("-p 300 (unreachable: smallest step)", sm, ["-p", "300"]),
+        ("-p 1 (largest step)", sm, ["-p", "1"]),
+        ("default quality", col, []),
+        ("-q 50 1x1", b"P5\n1 1\n255\n\x80", ["-q", "50"]),
+        ("-q 50 constant image", pnm("P5", 40, 30, 255, bytes([77]) * 1200), ["-q", "50"]),
         ("huge step (all zero)", col, ["-s", "1e9"]),
         ("tiny step (escape codes)", col, ["-s", "0.001"]),
         ("tiny step, 16-bit noise", pnm("P5", 40, 40, 65535, samples(1600, 65535, rng)), ["-s", "0.001"]),
@@ -268,10 +278,12 @@ def bad_input(b, tmp):
     good = pnm("P6", 70, 40, 255, smooth(70, 40, 255, 3))
     with open(src, "wb") as f:
         f.write(good)
-    for name, args in (("no step", []), ("step 0", ["-s", "0"]), ("step -1", ["-s", "-1"]),
+    for name, args in (("-q 0", ["-q", "0"]), ("-q 101", ["-q", "101"]), ("-q 7.5", ["-q", "7.5"]),
+                       ("-q and -s", ["-q", "50", "-s", "4"]), ("-p 0", ["-p", "0"]), ("-p nan", ["-p", "nan"]),
+                       ("step 0", ["-s", "0"]), ("step -1", ["-s", "-1"]),
                        ("step nan", ["-s", "nan"]), ("step inf", ["-s", "inf"]),
                        ("-l too many", ["-s", "4", "-l", "9"]), ("-f 99", ["-s", "4", "-f", "99"]),
-                       ("-R 0.7", ["-s", "4", "-R", "0.7"]), ("-T 1", ["-s", "4", "-T", "1"]),
+                       ("-R 0.7", ["-s", "4", "-R", "0.7"]), ("-T 0.5", ["-s", "4", "-T", "0.5"]),
                        ("-c xyz", ["-s", "4", "-c", "xyz"])):
         expect_error(f"encoder: {name}", [b["enc"], *args, src, comp], comp)
     expect_error("encoder: missing input", [b["enc"], "-s", "4", os.path.join(tmp, "nope.pgm"), comp], comp)
@@ -292,7 +304,7 @@ def bad_input(b, tmp):
 
     def dec_damaged(name, blob):
         """Rejected (exit 1, no output), or - when the damage does not change the
-        image, e.g. the lowest bit of theta - decoded to exactly the reference."""
+        image, e.g. the lowest bit of the step - decoded to exactly the reference."""
         nonlocal n, kept
         n += 1
         with open(dmg, "wb") as f:
@@ -308,7 +320,7 @@ def bad_input(b, tmp):
               f"exit {rc}, output left: {os.path.exists(out)}, stderr: {err[-300:]}")
 
     dec_damaged("empty compressed file", b"")
-    for cut in (3, 10, 31, 35, 36, 37, 40, len(data) // 2, len(data) - 1):
+    for cut in (3, 10, 31, 32, 33, 40, len(data) // 2, len(data) - 1):
         dec_damaged(f"compressed file cut at {cut}", data[:cut])
     dec_damaged("compressed file with extra bytes", data + b"\x00")
     for name, pos, val in (("version", 4, 9), ("kind", 5, 7), ("bpp", 6, 12), ("channels", 8, 2),
@@ -318,8 +330,7 @@ def bad_input(b, tmp):
         dec_damaged(f"header field {name}", bytes(blob))
     for name, off, v in (("rows 0", 12, 0), ("rows huge", 12, 0xFFFFFFFF), ("cols huge", 16, 1 << 24),
                          ("maxval 0", 20, 0), ("maxval 300", 20, 300), ("step nan", 24, 0x7FC00000),
-                         ("step -1", 24, 0xBF800000), ("theta 1", 28, 0x3F800000),
-                         ("step x2", 24, None), ("theta 0.5", 28, 0x3F000000), ("crc", 32, None)):
+                         ("step -1", 24, 0xBF800000), ("step x2", 24, None), ("crc", 28, None)):
         blob = bytearray(data)
         if v is None:       # a valid but different value
             v = int.from_bytes(blob[off:off + 4], "little") + (1 << 23 if off == 24 else 1)

@@ -28,6 +28,9 @@
  *         component and the luma coefficient at the same position is non-zero.
  * Model sets: (luma | chroma) x (LL | level 1 | level 2 | level >= 3).
  *
+ * After each band that has a non-zero value, its reconstruction offset code
+ * (quant.h, -128..127) follows as 8 direct bits; empty bands send nothing.
+ *
  * Encoder and decoder share the context code and keep the same "magnitudes
  * decoded so far" planes, so they cannot drift apart.
  */
@@ -65,6 +68,8 @@ typedef struct {
     ModelSet set[2][4];
     uint8_t *mag[3];      /* per component, rows x cols: capped |value| decoded so far */
     uint8_t *blk;         /* zero-block flags of the current band */
+    int theta[3][3 * DWT_MAX_LEVELS + 1];   /* offset code per component and band
+                                               (encoder: input; decoder: output, 0 if empty) */
 } CoefCoder;
 
 int  cc_init(CoefCoder *cc, const Layout *L);   /* 0, or -1 if out of memory */

@@ -8,12 +8,13 @@
 #include "lossy.h"
 #include "planes.h"
 #include "quant.h"
+#include "ratectl.h"
 
 #define VERSION 1
 
 void lossy_defaults(LossyParams *p)
 {
-    *p = (LossyParams){1.0, 0.4f, 0.0f, -1, FILTER_97, COLOUR_ICT};
+    *p = (LossyParams){0, 0, 0.4f, THETA_AUTO, -1, FILTER_97, COLOUR_ICT};
 }
 
 static int fail(char *err, const char *msg)
@@ -23,41 +24,38 @@ static int fail(char *err, const char *msg)
 }
 
 /* ------------------------- quantize / reconstruct ------------------------ */
-/* Shared by the encoder (to report the PSNR it will decode to) and the
-   decoder: the same code on the same values gives the same image. */
+/* Shared by the encoder (to measure the image the decoder will produce) and
+   the decoder: the same code on the same values gives the same image. */
 
-static void quantize(const Layout *L, Planes *P, double step, float R, int32_t *q[3])
+/* Quantize every band at this step; theta[c][b] gets the offset code
+   (forced, or the band's centroid). */
+static void quantize(const Layout *L, float *const coef[3], double step, float R, int theta_mode,
+                     int32_t *q[3], int theta[3][3 * DWT_MAX_LEVELS + 1], double *rowbuf)
 {
-    int w = L->cols;
     for (int c = 0; c < L->nc; c++)
         for (int b = 0; b < L->nbands; b++) {
             const Band *B = &L->band[b];
-            float inv = 1.0f / (float)band_step(L, step, c, b);
-            const float *src = P->c[c];
-            int32_t *dst = q[c];
-            #pragma omp parallel for schedule(static)
-            for (int y = B->y0; y < B->y0 + B->h; y++)
-                for (int x = B->x0; x < B->x0 + B->w; x++) {
-                    size_t i = (size_t)y * w + x;
-                    dst[i] = quant_one(src[i], inv, R);
-                }
+            BandStats s;
+            band_quant(coef[c], q[c], L->cols, B, (float)band_step(L, step, c, b), R, rowbuf, &s);
+            theta[c][b] = theta_mode == THETA_AUTO ? theta_code(&s) : theta_mode;
         }
 }
 
-static void reconstruct(const Layout *L, int32_t *const q[3], double step, float theta, Planes *rec)
+static void reconstruct(const Layout *L, int32_t *const q[3], double step,
+                        const int theta[3][3 * DWT_MAX_LEVELS + 1], Planes *rec)
 {
     int w = L->cols;
     for (int c = 0; c < L->nc; c++) {
         for (int b = 0; b < L->nbands; b++) {
             const Band *B = &L->band[b];
-            float st = (float)band_step(L, step, c, b);
+            float st = (float)band_step(L, step, c, b), th = theta_value(theta[c][b]);
             const int32_t *src = q[c];
             float *dst = rec->c[c];
             #pragma omp parallel for schedule(static)
             for (int y = B->y0; y < B->y0 + B->h; y++)
                 for (int x = B->x0; x < B->x0 + B->w; x++) {
                     size_t i = (size_t)y * w + x;
-                    dst[i] = dequant_one(src[i], st, theta);
+                    dst[i] = dequant_one(src[i], st, th);
                 }
         }
         dwt_inverse(rec->c[c], L->cols, L->rows, L->levels, L->filter);
@@ -123,6 +121,50 @@ static uint32_t samples_crc(const uint16_t *s, uint64_t n)
 
 /* -------------------------------- encoder ------------------------------- */
 
+/* P_min at q = 1 for 8 bits (decision X8): q = 1 gives ~0.1-0.2 bpp (median
+   over the 8-bit groups). Other depths keep the same error relative to the
+   peak, like P_max: + 20 log10(peak / 255) (16 bits: 76.2 dB, which matches
+   the raw16 measurements). */
+#define PMIN_8 28.0
+
+double lossy_quality_db(int quality, int bpp)
+{
+    double peak = (double)((1u << bpp) - 1);
+    double pmax = 10 * log10(12 * peak * peak) - 9;
+    double pmin = PMIN_8 + 20 * log10(peak / 255);
+    if (quality < 1) quality = 1;
+    if (quality > 100) quality = 100;
+    return pmin + (pmax - pmin) * (quality - 1) / 99.0;
+}
+
+/* Everything one trial step needs; the last trial's result stays in q, theta, out. */
+typedef struct {
+    const Image *im;
+    const Layout *L;
+    float *const *coef;
+    float R;
+    int theta_mode;
+    int32_t **q;
+    int (*theta)[3 * DWT_MAX_LEVELS + 1];
+    Planes *rec;
+    uint16_t *out;
+    double *rowbuf;
+    double last_step;
+    int decodes;
+} Trial;
+
+/* Quantize at this step and rebuild the image exactly as the decoder will. */
+static double trial_psnr(void *ctx, double step)
+{
+    Trial *t = ctx;
+    quantize(t->L, t->coef, step, t->R, t->theta_mode, t->q, t->theta, t->rowbuf);
+    reconstruct(t->L, t->q, step, (const int (*)[3 * DWT_MAX_LEVELS + 1])t->theta, t->rec);
+    planes_to_samples(t->rec, t->out);
+    t->last_step = step;
+    t->decodes++;
+    return psnr_samples(t->im->pix, t->out, (uint64_t)t->L->rows * t->L->cols * t->L->nc, t->im->bpp);
+}
+
 int lossy_encode(const Image *im, const LossyParams *p, FILE *f, LossyStats *st, char *err)
 {
     int rc = -1;
@@ -130,18 +172,19 @@ int lossy_encode(const Image *im, const LossyParams *p, FILE *f, LossyStats *st,
     int32_t *q[3] = {NULL, NULL, NULL};
     CoefCoder cc = {0};
     uint16_t *out = NULL;
+    double *rowbuf = NULL;
     RcEnc *e = NULL;
 
-    if (!(p->step > 0) || !isfinite(p->step) || p->step > 1e30) return fail(err, "invalid step");
-    if (!(p->theta >= 0 && p->theta < 1)) return fail(err, "theta must be in [0, 1)");
+    int fixed = p->step > 0;
+    if (fixed ? !isfinite(p->step) || p->step > 1e30 : !(p->target_db > 0) || !isfinite(p->target_db))
+        return fail(err, fixed ? "invalid step" : "invalid target PSNR");
+    if (p->theta != THETA_AUTO && (p->theta < -128 || p->theta > 127)) return fail(err, "theta must be in [-0.5, 0.5)");
     if (!(p->R >= 0 && p->R <= 0.5f)) return fail(err, "R must be in [0, 0.5]");
     if (im->rows > (1u << 24) || im->cols > (1u << 24)) return fail(err, "image too large");
 
     int w = (int)im->cols, h = (int)im->rows, nc = im->channels;
     int levels = p->levels < 0 ? default_levels(w, h) : p->levels;
     if (levels > dwt_max_levels(w, h)) return fail(err, "too many wavelet levels for this image size");
-    /* the decoder only knows the step as a float32: use exactly that */
-    float step = (float)p->step;
 
     if (planes_from_image(im, p->colour, &P)) goto oom;
     Layout L;
@@ -150,16 +193,30 @@ int lossy_encode(const Image *im, const LossyParams *p, FILE *f, LossyStats *st,
     for (int c = 0; c < nc; c++) dwt_forward(P.c[c], w, h, levels, p->filter);
 
     size_t npix = (size_t)w * h;
-    if (alloc_q(q, nc, npix)) goto oom;
-    quantize(&L, &P, step, p->R, q);
-    planes_free(&P);
-
-    /* the image the decoder will produce: its PSNR and CRC */
     uint64_t ns = (uint64_t)npix * nc;
+    if (alloc_q(q, nc, npix)) goto oom;
     if (planes_alloc(&rec, h, w, nc, colour, im->maxval)) goto oom;
     if (!(out = malloc(ns * sizeof *out))) goto oom;
-    reconstruct(&L, q, step, p->theta, &rec);
-    planes_to_samples(&rec, out);
+    if (!(rowbuf = malloc(4 * (size_t)h * sizeof *rowbuf))) goto oom;
+    if (cc_init(&cc, &L)) goto oom;
+
+    Trial t = {im, &L, P.c, p->R, p->theta, q, cc.theta, &rec, out, rowbuf, 0, 0};
+    RateCtl rcl = {&L, P.c, p->R, p->theta, (double)((1u << im->bpp) - 1), p->target_db,
+                   0, 0, rowbuf, trial_psnr, &t};
+    rcl.min_step = rcl.peak * 1e-6;
+    rcl.max_step = rcl.peak * 64;
+    double step, psnr;
+    if (fixed) {
+        step = (float)p->step;      /* the decoder only knows the step as a float32 */
+        psnr = trial_psnr(&t, step);
+    } else {
+        step = ratectl_find_step(&rcl, &psnr);
+        if (t.last_step != step) psnr = trial_psnr(&t, step);   /* leave q, theta, out at this step */
+        if (psnr < p->target_db)
+            fprintf(stderr, "warning: target %.2f dB not reached, got %.2f dB\n", p->target_db, psnr);
+    }
+    double est = st ? ratectl_estimate(&rcl, step) : 0;
+    planes_free(&P);
     planes_free(&rec);
 
     uint8_t hdr[LOSSY_HEADER];
@@ -175,12 +232,10 @@ int lossy_encode(const Image *im, const LossyParams *p, FILE *f, LossyStats *st,
     put_u32(hdr + 12, im->rows);
     put_u32(hdr + 16, im->cols);
     put_u32(hdr + 20, im->maxval);
-    put_f32(hdr + 24, step);
-    put_f32(hdr + 28, p->theta);
-    put_u32(hdr + 32, samples_crc(out, ns));
+    put_f32(hdr + 24, (float)step);
+    put_u32(hdr + 28, samples_crc(out, ns));
     if (fwrite(hdr, 1, sizeof hdr, f) != sizeof hdr) { fail(err, "write error"); goto done; }
 
-    if (cc_init(&cc, &L)) goto oom;
     if (!(e = malloc(sizeof *e))) goto oom;
     rc_enc_init(e, f);
     cc_encode(&cc, e, q);
@@ -189,8 +244,11 @@ int lossy_encode(const Image *im, const LossyParams *p, FILE *f, LossyStats *st,
     if (st) {
         st->bytes = LOSSY_HEADER + rc_enc_bytes(e);
         st->bpp = 8.0 * (double)st->bytes / (double)npix;
+        st->psnr = psnr;
+        st->step = step;
+        st->est_db = est;
         st->levels = levels;
-        st->psnr = psnr_samples(im->pix, out, ns, im->bpp);
+        st->decodes = t.decodes;
     }
     rc = 0;
     goto done;
@@ -199,6 +257,7 @@ oom:
 done:
     free(e);
     free(out);
+    free(rowbuf);
     cc_free(&cc);
     free_q(q);
     planes_free(&P);
@@ -216,8 +275,8 @@ int lossy_decode(const uint8_t *data, size_t n, Image *im, char *err)
     int kind = data[5], bpp = data[6], be = data[7], nc = data[8];
     int colour = data[9], filter = data[10], levels = data[11];
     uint32_t rows = get_u32(data + 12), cols = get_u32(data + 16), maxval = get_u32(data + 20);
-    float step = get_f32(data + 24), theta = get_f32(data + 28);
-    uint32_t crc = get_u32(data + 32);
+    float step = get_f32(data + 24);
+    uint32_t crc = get_u32(data + 28);
 
     if (kind != KIND_RAW && kind != KIND_PGM && kind != KIND_PPM) return fail(err, "damaged header (kind)");
     if (bpp != 8 && bpp != 16) return fail(err, "damaged header (bpp)");
@@ -231,7 +290,7 @@ int lossy_decode(const uint8_t *data, size_t n, Image *im, char *err)
         || (kind == KIND_RAW && maxval != (1u << bpp) - 1)
         || (kind != KIND_RAW && (bpp == 8) != (maxval < 256)))
         return fail(err, "damaged header (maxval)");
-    if (!(step > 0) || !isfinite(step) || !(theta >= 0 && theta < 1)) return fail(err, "damaged header (step)");
+    if (!(step > 0) || !isfinite(step)) return fail(err, "damaged header (step)");
 
     int rc = -1;
     int w = (int)cols, h = (int)rows;
@@ -246,10 +305,9 @@ int lossy_decode(const uint8_t *data, size_t n, Image *im, char *err)
     if (alloc_q(q, nc, npix) || cc_init(&cc, &L)) goto oom;
     rc_dec_init(&d, data + LOSSY_HEADER, n - LOSSY_HEADER);
     if (cc_decode(&cc, &d, q) || rc_dec_finish(&d)) { fail(err, "damaged or truncated compressed data"); goto done; }
-    cc_free(&cc);
-
     if (planes_alloc(&rec, h, w, nc, colour, maxval)) goto oom;
-    reconstruct(&L, q, step, theta, &rec);
+    reconstruct(&L, q, step, (const int (*)[3 * DWT_MAX_LEVELS + 1])cc.theta, &rec);
+    cc_free(&cc);
     free_q(q);
     q[0] = q[1] = q[2] = NULL;
 

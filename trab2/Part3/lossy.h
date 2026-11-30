@@ -15,11 +15,11 @@
  *  16  u32 cols
  *  20  u32 maxval
  *  24  f32 step        global quantization step
- *  28  f32 theta       reconstruction offset
- *  32  u32 crc         CRC-32 of the decoded samples (each as 2 little-endian bytes):
+ *  28  u32 crc         CRC-32 of the decoded samples (each as 2 little-endian bytes):
  *                      the encoder computes it on the image it rebuilt itself, the
  *                      decoder checks it, so any damage that changes the output is caught
- *  36  range-coder stream of all coefficients (coefcoder.h), to the end of the file
+ *  32  range-coder stream of all coefficients and of the per-band
+ *      reconstruction offsets (coefcoder.h), to the end of the file
  *
  * The PNM header of the output is generated ("P5"/"P6", size, maxval):
  * comments of the original are not kept.
@@ -32,12 +32,19 @@
 
 #include "imgfile.h"
 
-#define LOSSY_HEADER 36
+#define LOSSY_HEADER 32
+
+/* Quality 1..100 -> target PSNR (decision L10), linear in dB between
+   P_min = 28 + 20 log10(peak / 255) at q = 1 and P_max = 10 log10(12 peak^2) - 9
+   at q = 100. 8 bits: 28.0 .. 49.9 dB; 16 bits: 76.2 .. 98.1 dB. */
+#define QUALITY_DEFAULT 75
+double lossy_quality_db(int quality, int bpp);
 
 typedef struct {
-    double step;       /* global quantization step (> 0) */
+    double step;       /* > 0: use this global step (no rate control) */
+    double target_db;  /* otherwise: smallest file with PSNR >= target_db */
     float  R;          /* encoder rounding offset (dead zone) */
-    float  theta;      /* decoder reconstruction offset */
+    int    theta;      /* THETA_AUTO (per-band centroid) or a forced offset code (quant.h) */
     int    levels;     /* -1 = default for the image size */
     int    filter;     /* FILTER_97 / FILTER_53 */
     int    colour;     /* COLOUR_ICT / COLOUR_NONE (colour images only) */
@@ -47,7 +54,10 @@ typedef struct {
     uint64_t bytes;    /* size of the compressed file */
     double   bpp;      /* bits per pixel (8 * bytes / (rows * cols)) */
     double   psnr;     /* of the decoded image, as img_cmp computes it */
+    double   step;     /* global step used */
+    double   est_db;   /* PSNR estimated from the coefficients at that step */
     int      levels;
+    int      decodes;  /* real reconstructions made by the rate control */
 } LossyStats;
 
 void lossy_defaults(LossyParams *p);

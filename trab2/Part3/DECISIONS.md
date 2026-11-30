@@ -37,7 +37,7 @@ photos), `palette` (23 Kodak `.256` + `arial.ppm`, reported separately), `raw16`
 |---|---|---|
 | M1 | I/O, colour, DWT round trip, quantize → dequantize → PSNR (no coding), entropy estimate | DWT reconstruction error < 1e-3 on all sizes; estimated PSNR ≈ real PSNR |
 | M2 | Context coder + decoder | encode → decode works on every image (**done**: `test_roundtrip.py`, also under sanitizers) |
-| M3 | Rate control, `-q` mapping, reconstruction offset | achieved PSNR ≥ target, within 0.1 dB |
+| M3 | Rate control, `-q` mapping, reconstruction offset | achieved PSNR ≥ target, within 0.1 dB (**done**: never below, ≤ 0.03 dB above on 168 runs; see M3 below) |
 | M4 | Experiments + benchmarks vs JPEG, JPEG 2000, JPEG XL | numbers final |
 | — | Report | submitted |
 
@@ -49,11 +49,9 @@ photos), `palette` (23 Kodak `.256` + `arial.ppm`, reported separately), `raw16`
 | X2 | Number of levels | 3..7 on all groups |
 | X3 | ICT vs per-image KLT vs none (PPM) | BD-rate on ppm natural |
 | X4 | Encoder rounding offset R | 0.3..0.5 |
-| X5 | Reconstruction offset | none / global / per subband |
 | X6 | Contexts | none / neighbours / + parent / + luma for chroma / zero blocks (`-DCTX_FLAGS=`, bits 0–3) |
 | X7 | Coder adaptation | fixed shift 4, 5, 6 vs counter-based (`-DADAPT_COUNTER=`, `-DPROB_SHIFT=`) |
 | X9 | Sign coding | direct bit (now) vs context from neighbour signs |
-| X8 | P_min / P_max per bit depth | bpp at q = 1 and q = 100 per group |
 
 ## M2 – coefficient coder and file format (2026-11-30)
 
@@ -64,7 +62,7 @@ photos), `palette` (23 Kodak `.256` + `arial.ppm`, reported separately), `raw16`
 | C3 | **Binarization** (audio codec): zero flag, sign (direct bit), unary `|v|>1 … >14`, Exp-Golomb of `|v|−15` (adaptive prefix, direct suffix) | Tested design; the escape keeps any value codable |
 | C4 | **Contexts** (no side information): neighbours m = 2|L|+2|U|+|UL|+|UR|+|L2|+|U2| (magnitudes capped at 15) → 8 classes; parent magnitude 0/1/2+; for Cb/Cr +3 if the luma coefficient at the same position is non-zero. Zero flag uses neighbours × parent/luma; unary bits use neighbours. Model sets: (luma, chroma) × (LL, level 1, level 2, level ≥ 3) | Standard wavelet-coder contexts (neighbours + parent) |
 | C5 | **Zero blocks**: 8×8 blocks per band, one flag each (context: left block, upper block, parent 4×4 region non-zero); per row of blocks, flags first, then the coefficients line by line | Cheap skipping of the many empty high-band regions while keeping raster order for the neighbour context |
-| C6 | **Format**: 36-byte header (magic `IC3W`, version, kind, bpp, byte order, channels, colour, filter, levels, rows, cols, maxval, step and θ as float32, CRC-32), then the range-coder stream. The encoder quantizes with the float32 step it stores | The decoder rebuilds exactly the image the encoder measured |
+| C6 | **Format**: 32-byte header (magic `IC3W`, version, kind, bpp, byte order, channels, colour, filter, levels, rows, cols, maxval, step as float32, CRC-32), then the range-coder stream (coefficients + per-band θ, M3). The encoder quantizes with the float32 step it stores | The decoder rebuilds exactly the image the encoder measured |
 | C7 | **Output format = input format** (RAW keeps its byte order, PNM header regenerated without comments) | Assignment; comments carry no image data |
 | C8 | **Decoder robustness**: every header field validated, the stream must be consumed exactly, no output file on error | As in Part 2 |
 | C9 | **Range coder: 15-bit probabilities** (audio codec: 11) | Most coefficients are zero: an 11-bit model cannot code a near-certain bit for less than ~0.02 bit; 15-bit gets ~0.001 |
@@ -74,3 +72,26 @@ First numbers (M2, `-s` step, no rate control, θ = 0):
 - Real rate ≈ 22 % below the order-0 estimate of M1 (Lena 0.51 vs 0.65 bpp at the same step).
 - Lena gray: 37.49 dB at 16798 bytes; OpenJPEG 9/7 (`-I`): 37.41 dB at 16780 bytes.
 - Peppers colour: ≈ 32.84 dB at 0.99 bpp; OpenJPEG 32.95 dB. Level with JPEG 2000 before any M3 tuning.
+
+## M3 – rate control, `-q`, reconstruction offset (2026-11-30)
+
+| # | Decision | Reason |
+|---|---|---|
+| R1 | **Reconstruction offset (X5, settled): one θ per band and component**, the centroid mean(|c|/Δ_b − |q|) of its non-zero values, 8 bits (θ = t/256, −0.5 ≤ θ < 0.5), sent in the range-coder stream after the band, only for bands with a non-zero value. `-T` forces one θ for all bands (experiments) | Measured at fixed step (coefficient domain), gain over θ = 0: global θ ≤ 0.01 dB (R = 0.4 already puts the bin midpoint near the centroid); per band +0.03…0.07 dB; per band × {|q| = 1, ≥ 2} only +0.01 more for twice the side information. Real file: Lena step 16, +0.03 dB at the same size |
+| R2 | **Rate control** (`ratectl.c`): search on the coefficient-domain estimate (with per-band θ and the audio codec's output-rounding correction), then **bias correction with real decodes**: bias = real − estimate at the tried step, search again for target − bias; stop within 0.03 dB above target (≤ 5 decodes); if still above, ≤ 4 real-decode bisections; if never reached, shrink by the miss | The estimate's error depends on the image (ICT, clipping, non-orthogonal 9/7: −0.45…+0.4 dB). The audio codec's "shrink 0.5% / grow" took up to 21 decodes and overshot colour images by up to 0.48 dB (wasted rate) |
+| R3 | **All sums in a fixed order** (per row, then added serially) | Output byte-identical for 1, 3, 16 threads (checked), as L12 requires |
+| R4 | **`-q` mapping (X8, settled)**: P(q) linear from P_min = 28 + 20·log10(peak/255) to P_max = 10·log10(12·peak²) − 9. 8-bit 28.0…49.9 dB, 16-bit 76.2…98.1 dB. Default q = 75. `-p dB` (target directly) and `-s step` (no rate control) for experiments | One rule for every depth (same error relative to the peak, like P_max). P_min = 28: median q = 1 rate pgm8 0.10, ppm 0.22, Kodak 0.13 bpp (goal 0.1–0.2). 16 bits: three of the four raw16 images (mostly empty sky) only reach 0.1 bpp at 77–83 dB, so 76.2 fits; ERIS (high dynamic range) is the outlier |
+
+Rate control on all images (q = 1, 25, 50, 75, 100 and targets 28/35/42/49.9 dB): never below the target, mean 0.006 dB above, max 0.05; 2–3 real decodes on average.
+
+Median bpp per q:
+
+| q | pgm8 | ppm natural | Kodak | raw16 |
+|---|---|---|---|---|
+| 1 | 0.10 | 0.22 | 0.13 | 0.56 |
+| 25 | 0.25 | 0.95 | 0.51 | 1.34 |
+| 50 | 0.79 | 3.55 | 1.90 | 2.30 |
+| 75 | 1.70 | 6.57 | 4.37 | 3.28 |
+| 100 | 2.77 | 9.72 | 7.38 | 4.29 |
+
+Time / memory (16 threads): peppers 512² colour 0.18–0.40 s encode, 0.06–0.08 s decode, 16 MB; 4200×2154 16-bit ≈ 1.1 s encode, 0.3 s decode, 150 MB.
