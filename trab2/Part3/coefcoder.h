@@ -29,10 +29,14 @@
  * Model sets: (luma | chroma) x (LL | level 1 | level 2 | level >= 3).
  *
  * After each band that has a non-zero value, its reconstruction offset code
- * (quant.h, -128..127) follows as 8 direct bits; empty bands send nothing.
+ * (quant.h, THETA_MIN..THETA_MAX) follows as THETA_BITS direct bits; empty
+ * bands send nothing.
  *
- * Encoder and decoder share the context code and keep the same "magnitudes
- * decoded so far" planes, so they cannot drift apart.
+ * Encoder and decoder share the context code. The contexts of the detail
+ * bands read the quantized values directly (the decoder's are 0 until
+ * decoded; the encoder only looks at positions already coded), so no extra
+ * planes are needed (decision B1); the LL band keeps its residual
+ * magnitudes in a buffer of its own size.
  */
 #ifndef COEFCODER_H
 #define COEFCODER_H
@@ -57,10 +61,14 @@
 
 #define CC_NCTX    8
 #define CC_PCTX    6
-#define CC_NUNARY  14
-#define CC_ESCAPE  15
+#ifndef CC_NUNARY
+#define CC_NUNARY  14     /* unary bits before the escape (experiment C: 8 / 14 / 20) */
+#endif
+#define CC_ESCAPE  (CC_NUNARY + 1)
 #define CC_EG_MAX  31
-#define CC_ZB      8      /* zero-block size */
+#ifndef CC_ZB
+#define CC_ZB      8      /* zero-block size (experiment A8: 4 / 8 / 16) */
+#endif
 #define CC_MAG_CAP 15
 
 typedef struct {
@@ -71,14 +79,51 @@ typedef struct {
     Prob sg[4][9];
 } ModelSet;
 
+/* Experiment A1: rate-distortion optimised quantization. Before coding, a dry
+   run of the coder (same contexts, same adapting models, no output) decides
+   for every value +-1 of a detail band whether it is cheaper as 0: it becomes 0
+   when the error added, (u^2 - (u - 1 - theta)^2) * step^2 with u = |c| / step_b,
+   is smaller than lambda times the bits saved (zero flag, sign, first unary
+   bit), lambda = RDOQ_K * (2 ln 2 / 12) * step^2 (the high-rate slope of
+   D(R) at D = step^2 / 12). Greedy, in coding order, so later contexts see the
+   decisions. RDOQ_K = 0: off. Default K = 1, mode 7 (experiments A1, A1b:
+   -1.9 % BD-rate; costs encoder time, the decoder is unchanged). */
+#ifndef RDOQ_K
+#define RDOQ_K 1
+#endif
+/* RDOQ decisions (bits): 1 = +-1 -> 0; 2 = also |q| = 2 -> 1; 4 = also a whole
+   zero block (blocks holding only +-1 values: all of them -> 0, saving the
+   block's zero flags as well). */
+#ifndef RDOQ_MODE
+#define RDOQ_MODE 7
+#endif
+
+/* Experiment B2 (cost of parallel decoding): every detail band is cut into
+   STRIPES horizontal stripes of whole zero-block rows; each stripe has its own
+   models and no context reads across a stripe border (neighbours above,
+   signs, zero-block flags, the parent), as N independent streams would.
+   Still one stream (the format is unchanged): this only measures the bits.
+   1 = off. */
+#ifndef STRIPES
+#define STRIPES 1
+#endif
+
 typedef struct {
     const Layout *L;
-    ModelSet set[2][4];
-    uint8_t *mag[3];      /* per component, rows x cols: capped |value| decoded so far */
+    ModelSet set[STRIPES][2][4];
+    uint8_t *llmag[3];    /* per component: capped |residual| of the LL band (the
+                             detail bands' contexts read the quantized values) */
     uint8_t *blk;         /* zero-block flags of the current band */
-    int8_t *sgn[3];       /* SIGN_CTX: sign (-1, 0, 1) of each value decoded so far */
     int theta[3][3 * DWT_MAX_LEVELS + 1];   /* offset code per component and band
                                                (encoder: input; decoder: output, 0 if empty) */
+    int dirty;                              /* models / planes used since cc_init */
+    /* RDOQ dry run only (rdo_lambda > 0) */
+    double rdo_lambda;
+    float *const *rdo_coef;                 /* transformed planes */
+    const float (*rdo_step)[3 * DWT_MAX_LEVELS + 1];
+    const float *rdo_cur;                   /* plane of the component being coded */
+    const int32_t *rdo_lum;                 /* luma quantized values (chroma), or NULL */
+    float rdo_inv, rdo_t1;                  /* 1 / step_b and 1 + theta of the band */
 } CoefCoder;
 
 int  cc_init(CoefCoder *cc, const Layout *L);   /* 0, or -1 if out of memory */
@@ -86,6 +131,12 @@ void cc_free(CoefCoder *cc);
 
 /* q[c] are full planes (rows x cols, Mallat layout) of quantized values. */
 void cc_encode(CoefCoder *cc, RcEnc *e, int32_t *const q[3]);
+
+/* RDOQ (see RDOQ_K): change values +-1 of q to 0 where that is cheaper.
+   step[c][b] = band steps, theta = the offset codes before the decisions
+   (the caller recomputes them afterwards). Leaves the coder ready for cc_encode. */
+int  cc_rdoq(CoefCoder *cc, int32_t *const q[3], float *const coef[3],
+             const float step[3][3 * DWT_MAX_LEVELS + 1], double k);
 
 /* Fills q[c]. Returns 0, or -1 if the data cannot come from the encoder; the
    caller also checks d->err (truncated stream). */

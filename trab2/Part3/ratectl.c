@@ -9,8 +9,10 @@
 #define VERIFY_TRIES  20
 #define VERIFY_SHRINK 0.995
 #define CORRECT_ROUNDS 5      /* real decodes to correct the estimate's bias */
-#define CLOSE_DB       0.03
-#define FINAL_ROUNDS   4      /* real-decode bisection when still above target + CLOSE_DB */   /* stop when the real PSNR is in [target, target + this) */
+#ifndef CLOSE_DB
+#define CLOSE_DB       0.03   /* stop when the real PSNR is in [target, target + this) (experiment C) */
+#endif
+#define FINAL_ROUNDS   4      /* real-decode bisection when still above target + CLOSE_DB */
 
 /*
  * Mean of round(e)^2 for e ~ N(0, s2): the error left after the decoder
@@ -44,7 +46,7 @@ double ratectl_estimate(const RateCtl *rc, double step)
             if (B->w == 0 || B->h == 0) continue;
             float st = (float)band_step(L, step, c, b);
             BandStats s;
-            band_quant(rc->coef[c], NULL, L->cols, B, st, rc->R, rc->rowbuf, &s);
+            band_quant(rc->coef[c], NULL, L->cols, B, st, band_R(B, rc->R), rc->rowbuf, &s);
             int t = rc->theta == THETA_AUTO ? theta_code(&s) : rc->theta;
             se += L->gain[b] * L->weight[c] * band_se(&s, st, theta_value(t));
         }
@@ -103,12 +105,26 @@ double ratectl_find_step(const RateCtl *rc, double *achieved_db)
     double best = 0, best_db = 0;       /* largest step that reached db for real */
     double fail = INFINITY;             /* smallest step above best that did not */
     double step = 0, real = 0, bias = 0;
+    double pstep = 0, preal = 0;        /* the real point before (step, real) */
 
     /* Search on the estimate, measure the real PSNR, correct the estimate by
-       the difference seen at that step, search again. */
+       the difference seen at that step, search again. From the third trial on,
+       when the bias changes with the step (it does with RDOQ, which the
+       estimate does not model), a secant on the last two real points, aimed
+       a third of CLOSE_DB above the target, gets there in one step instead
+       of creeping up from below. */
     for (int i = 0; i < CORRECT_ROUNDS; i++) {
-        double s = to_float(search(rc, db - bias, step), rc->min_step);
+        double s = 0;
+        if (i >= 2 && pstep > 0 && pstep != step && preal != real) {
+            double slope = (real - preal) / (log(step) - log(pstep));   /* dB per unit of log step, < 0 */
+            if (slope < 0 && isfinite(slope))
+                s = exp(log(step) + (db + CLOSE_DB / 3 - real) / slope);
+        }
+        if (s > 0) s = to_float(clampd(s, rc->min_step, rc->max_step), rc->min_step);
+        else s = to_float(search(rc, db - bias, step), rc->min_step);
         if (i > 0 && s == step) break;
+        pstep = step;
+        preal = real;
         step = s;
         real = rc->real_psnr(rc->ctx, step);
         if (real >= db && step > best) { best = step; best_db = real; }

@@ -39,6 +39,7 @@ photos), `palette` (23 Kodak `.256` + `arial.ppm`, reported separately), `raw16`
 | M2 | Context coder + decoder | encode → decode works on every image (**done**: `test_roundtrip.py`, also under sanitizers) |
 | M3 | Rate control, `-q` mapping, reconstruction offset | achieved PSNR ≥ target, within 0.1 dB (**done**: never below, ≤ 0.03 dB above on 168 runs; see M3 below) |
 | M4 | Experiments + benchmarks vs JPEG, JPEG 2000, JPEG XL | numbers final (**done**: see M4 below, `results/`) |
+| M5 | Improvements (RDOQ, mixing), parameter sweeps, fuzzing, stronger opponents | kept only what the benchmark justifies (**done**: see M5 below) |
 | — | Report | submitted |
 
 ## Experiments
@@ -164,3 +165,76 @@ decodes and estimates), about the same as JPEG XL; the decoder is ~1.5× JPEG
 2000, dominated by the serial context decoding (one stream, L12). Memory ≈ 16
 bytes per sample at encode (coefficients, quantized values, reconstruction,
 output), 2× JPEG 2000, below JPEG XL.
+
+## M5 – improvements, sweeps and checks (2026-12-02)
+
+Same method as M4 (`experiments.py`, BD-rate, four groups, 6 targets each;
+tables in `results/experiments_m5.md`). Every change is a compile-time switch
+whose old value reproduces the M4 files byte for byte.
+
+| # | Question | Result (BD-rate against M4, mean of the four groups) | Decision |
+|---|---|---|---|
+| A1 | **RDOQ**: before coding, a dry run of the coder (same contexts and adapting models, no output) zeroes a ±1 when the error added, (u² − (u−1−θ)²)·Δ², is below λ × the bits saved; λ = K·(2 ln 2/12)·Δ² (high-rate slope of D(R)) | K 0.5: −0.23; **K 1: −1.57**; 1.5: −1.22; 2: +0.49; 3: +5.24. Also lowering \|q\| 2 → 1 and zeroing whole zero blocks that hold only ±1 (mode 7), K 1: **−1.91** (pgm8 −1.84, ppm −1.82, palette −2.44, raw16 −1.53) | **on, K 1, mode 7** (`RDOQ_K`, `RDOQ_MODE`). Encoder only, format unchanged |
+| A2 | **Two-speed probability mixing** (fast and slow estimate, both limited by the counter while young, averaged) | 4/6: +0.41; 4/7: +0.03; 5/7: −0.11; 4/8: −0.13; **5/8: −0.22**; 5/9: −0.23; 6/8: −0.15 | **on, 5 / 8** (`MIX`): consistent on every group, no measurable time cost; 5/9 is within noise |
+| A12 | Both | **−2.13** (pgm8 −2.07, ppm −2.01, palette −2.66, raw16 −1.79); the final M5 codec against M4: M4 needs +2.19 % | both are the defaults |
+| A5 | Rounding offset of the LL band 0.4 / 0.5 | −0.02 / −0.02 | **no** (noise; LL is a tiny part of the data) |
+| A8 | Zero-block size 4×4 / 16×16 | +0.51 / −0.01 | **keep 8×8** (C5 confirmed) |
+| C1 | Levels rule: low band ≤ 16 / 64 px | +0.07 / +0.50 | **keep 32** (L6 confirmed) |
+| C2 | θ in 6 bits | −0.02 | **keep 8** (noise; 8 bits is the safe side) |
+| C3 | Unary bits before the escape 8 / 20 | −0.02 / +0.03 | **keep 14** (flat) |
+| C4 | Probability precision 12 / 16 bits | +0.08 / +0.02 | **keep 15**. Much smaller than C9 expected: the counter adaptation rarely pushes a model to the extremes where 12 bits would cost |
+| C5 | Rate-control tolerance CLOSE_DB 0.01 / 0.05 | BD −0.02 / 0.00; real decodes per file 3.06 / 2.50 (0.03) / 2.39; mean dB above 0.004 / 0.012 / 0.017 | **keep 0.03** (`results/closedb.md`) |
+| X7 | Adaptation, again (on M4) | unchanged: counter shift 6 best among the single estimates | mixing (A2) replaces it |
+
+| # | Decision | Reason |
+|---|---|---|
+| R7 | **Rate control: from the third real decode, a secant on the last two real points** (log step), aimed CLOSE_DB/3 above the target, instead of another bias-corrected search | With RDOQ the bias of the estimate changes with the step, and the search crept up from below (5 decodes: 37.26 → 37.99 → 37.997 → 37.9997 → 38.0002 dB). Now 3. 1920×1280 at 38 dB: 0.50 → 0.28 s. Files that needed ≤ 2 decodes are unchanged. Never below the target (276 runs), mean 0.012 dB above, max 0.03 |
+| T2 | **Synthesis gains as a constant table** (`dwt.c`; `test_dwt` checks it against the measurement) | Every run recomputed them (an inverse transform of a 2^18-sample impulse per filter, level and band): ~20 ms, most of a small image's time. Lena decode 28 → 7.7 ms; output identical |
+| T3 | **RDOQ dry run adapts the models only** (no range-coder arithmetic) | Same decisions; −8 % encode time on large images |
+| B1 | **Memory: 10 bytes per sample at encode (was 18), 6 at decode (was 10.5); files byte-identical.** (1) The coder reads its contexts (neighbours, signs, parent, luma) from the quantized values instead of separate magnitude and sign planes; only the LL band keeps its residual magnitudes (LL-sized buffer). (2) PSNR and CRC are computed row by row from the reconstruction, no decoded-image buffer. (3) One int32 buffer per component holds the quantized values and then, in place, the reconstruction (encoder trials and decoder). (4) Since the trials destroy the quantized values, the final step is quantized again; RDOQ only lowers magnitudes by 1, so a 1-bit map per sample of where it did (kept for the two trials that can be final: 0.375 bytes per sample) rebuilds its result without a second RDOQ pass. (5) The CRC is computed only for trials that reach the target | Memory was our weakest number (raw16 encode 159 MB, JPEG 2000 71). Now raw16 92 / 57 MB (JPEG 2000 72 / 46), ppm 24 / 15 (22 / 15). Cost: encode +7…11 % single-threaded (the extra quantization and map), decode slightly faster |
+| B2 | **No parallel entropy decoding** (streams per stripe) | Measured without changing the format (`STRIPES`: every band in N stripes with their own models and no context across borders, as N independent streams would have): 2 stripes +0.50 %, 4: +1.21 %, 8: +2.18 % (raw16 least, colour most), plus ~8 bytes per stream (length, coder flush), another ~0.5 % on small low-rate files. One stream per colour component would help colour images only and at most ~1.3× (the chroma contexts need the luma). Entropy decoding is most of our decode time, but we already decode faster than JPEG 2000: not worth half the RDOQ gain |
+
+Benchmark with the M5 defaults (`results/benchmark.md`; M4 tables kept as
+`results/benchmark_m4.md`). JPEG XL now also at effort 9 (`cjxl -e 9`, its
+strongest practical setting; libjxl 0.11 cannot switch off its perceptual
+tuning, and OpenJPEG has no PSNR option beyond `-I`).
+
+| codec (BD-rate against JPEG 2000, %) | pgm8 | ppm | palette | raw16 |
+|---|---|---|---|---|
+| **ours M5** | **−9.3** | **−16.1** | **−12.3** | **−9.4** |
+| ours M4 | −7.5 | −14.2 | −9.9 | −8.2 |
+| JPEG XL | +0.5 | +50.4 | +33.2 | −7.2 |
+| JPEG XL e9 | +1.6 | +48.9 | +32.9 | −8.7 |
+
+Per image (`results/benchmark.md`): smaller than JPEG 2000 on every one of the
+46 images (worst −1.8 %, a palette image; best −22.7 %), smaller than JPEG XL
+on 45 of 46 (the exception: one raw16 image, +3.7 % against e7, +5.7 % against e9).
+
+| s/MP, one thread (M5, with B1) | encode pgm8 / ppm / raw16 | decode pgm8 / ppm / raw16 | memory enc ppm / raw16 MB | memory dec ppm / raw16 MB |
+|---|---|---|---|---|
+| ours | 0.15 / 0.47 / 0.24 | 0.03 / 0.09 / 0.05 | 24 / 92 | 15 / 57 |
+| ours, 4 threads | 0.10 / 0.32 / 0.16 | 0.03 / 0.08 / 0.05 | 24 / 93 | 16 / 57 |
+| ours before B1 | 0.14 / 0.43 / 0.22 | 0.03 / 0.10 / 0.05 | 40 / 159 | 23 / 92 |
+| JPEG 2000 | 0.09 / 0.24 / 0.12 | 0.04 / 0.12 / 0.08 | 22 / 72 | 15 / 46 |
+| JPEG XL e7 / e9 | 0.37 / 1.6 | 0.03 / 0.02–0.05 | 66 / 258 (e9: 213 / 1123) | 14 / 46 |
+
+The decoder is now faster than JPEG 2000 on every group (the gain table, T2);
+RDOQ makes the 16-bit encode slower (M4 0.13 → 0.24 s/MP); memory is now
+close to JPEG 2000 (B1). Threads
+(`results/threads.md`): 3–4 remain the best count on this machine (T1
+confirmed); output identical for 1–16 threads.
+
+Checks:
+- `test_roundtrip.py` also runs real-size 16-bit PGM and PPM (the dataset has
+  16 bits only as RAW): the raw16 1124² image as PGM, peppers × 257 as PPM,
+  peppers' green × 16 as a 12-bit PGM. At equal PSNR the 16-bit copy of an
+  8-bit image costs the same as the original (0.372 vs 0.372 bpp at 33.4 dB).
+  Note on `-q` (R4): for 16 bits it targets the same error in LSBs as for 8
+  bits, so an 8-bit image stored in 16 bits is coded nearly losslessly at any q
+  (peppers × 257, q = 25: 26 bpp). Real 16-bit content (raw16) is what R4 was
+  tuned for.
+- `fuzz_dec.py` (sanitizer build): 15 981 damaged files (bit flips, random
+  bytes and runs, zero runs, truncation, appended bytes, chunks duplicated or
+  removed) from 16 seed files: 15 909 rejected, 72 decoded to the unchanged
+  image, 0 crashes, sanitizer reports, hangs or wrong images accepted
+  (`results/fuzz.md`).

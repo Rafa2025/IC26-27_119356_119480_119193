@@ -143,6 +143,14 @@ int main(void)
         int maxl = dwt_max_levels(sizes[i][0], sizes[i][1]);
         for (int l = 0; l <= maxl; l++) test_bands(sizes[i][0], sizes[i][1], l);
     }
+    /* the constant gain table must be what the measurement gives */
+    for (int f = 0; f < 2; f++)
+        for (int l = 0; l <= DWT_MAX_LEVELS; l++)
+            for (int hi = 0; hi <= 1; hi++) {
+                double m = dwt_gain_measured(f, l, hi), g = sqrt(dwt_gain(f, l, hi ? BAND_HH : BAND_LL));
+                CHECK(fabs(m - g) <= 1e-12 * m, "gain table filter %d level %d %s: table %.17g, measured %.17g",
+                      f, l, hi ? "high" : "low", g, m);
+            }
     for (int l = 0; l <= 4; l += 4) test_gains(FILTER_97, l);
     for (int l = 0; l <= 4; l += 4) test_gains(FILTER_53, l);
     test_colour();

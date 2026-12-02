@@ -44,7 +44,24 @@
 #define PROB_SHIFT (ADAPT_COUNTER ? 6 : 5)   /* (final) adaptation speed */
 #endif
 
-#define RC_PROB_BITS 15
+#ifndef RC_PROB_BITS
+#define RC_PROB_BITS 15              /* probability precision (experiment C: 12 / 15 / 16) */
+#endif
+
+/* Experiment A2: two-speed mixing. Each model keeps a fast and a slow
+   estimate (shift MIX_FAST and MIX_SLOW, both limited by the counter while the
+   model is young) and codes with their average. Default: on, 5 / 8 (-0.2 %
+   BD-rate, no measurable time cost). MIX 0 = one estimate (ADAPT_COUNTER,
+   PROB_SHIFT below; ADAPT_COUNTER and PROB_SHIFT only matter then). */
+#ifndef MIX
+#define MIX 1
+#endif
+#ifndef MIX_FAST
+#define MIX_FAST 5
+#endif
+#ifndef MIX_SLOW
+#define MIX_SLOW 8
+#endif
 #define RC_PROB_ONE  (1u << RC_PROB_BITS)
 #define RC_PROB_INIT (RC_PROB_ONE / 2)  /* P(0) = 1/2 before anything is seen */
 #define RC_TOP       (1u << 24)          /* renormalise when range drops below */
@@ -53,17 +70,40 @@
 typedef struct {
     uint16_t p;        /* P(bit = 0), out of RC_PROB_ONE */
     uint16_t n;        /* bits seen, saturating (counter mode only) */
+#if MIX
+    uint16_t a, b;     /* fast and slow estimates; p = their average */
+#endif
 } Prob;
 
 /* Set n models to P(0) = 1/2, nothing seen. */
 static inline void rc_prob_init(Prob *p, size_t n)
 {
-    for (size_t i = 0; i < n; i++) p[i] = (Prob){RC_PROB_INIT, 0};
+    for (size_t i = 0; i < n; i++) {
+        p[i].p = RC_PROB_INIT;
+        p[i].n = 0;
+#if MIX
+        p[i].a = p[i].b = RC_PROB_INIT;
+#endif
+    }
 }
 
 /* Move the model towards the bit just coded. */
 static inline void rc_prob_update(Prob *m, int bit)
 {
+#if MIX
+    int sh = 32 - __builtin_clz((unsigned)m->n + 1u);   /* counter: 1, 2, 2, 3, ... */
+    if (sh < MIX_SLOW) m->n++;
+    int sf = sh < MIX_FAST ? sh : MIX_FAST, ss = sh < MIX_SLOW ? sh : MIX_SLOW;
+    if (!bit) {
+        m->a += (uint16_t)((RC_PROB_ONE - m->a) >> sf);
+        m->b += (uint16_t)((RC_PROB_ONE - m->b) >> ss);
+    } else {
+        m->a -= (uint16_t)(m->a >> sf);
+        m->b -= (uint16_t)(m->b >> ss);
+    }
+    m->p = (uint16_t)(((uint32_t)m->a + m->b) >> 1);
+    return;
+#endif
 #if ADAPT_COUNTER
     /* shift = bit length of (n + 1): 1, 2, 2, 3, 3, 3, 3, 4, ... up to PROB_SHIFT */
     int shift = 32 - __builtin_clz((unsigned)m->n + 1u);

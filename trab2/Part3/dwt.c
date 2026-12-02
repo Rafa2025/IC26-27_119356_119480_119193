@@ -225,11 +225,47 @@ int dwt_bands(int w, int h, int levels, Band *out)
 
 /* g1[filter][level][0 = low, 1 = high]: energy of the 1-D synthesis basis of a
    coefficient in the low band after `level` splits, or in the high band of
-   split `level`. Measured with an impulse in the middle of the band of a long
-   signal, so the borders do not matter. 2-D gains are products (separable). */
+   split `level`. 2-D gains are products (separable). They are constants:
+   computing them took ~20 ms per run (an inverse transform of a 2^18-sample
+   impulse for every filter, level and band), most of the time of a small
+   image, so the table below holds the values dwt_gain_measured() computes
+   (test_dwt checks that they are equal). */
+static const double G1[2][DWT_MAX_LEVELS + 1][2] = {
+    {   /* FILTER_97 */
+        {1, 1},
+        {0.98295347261611576, 1.0404358640388296},
+        {1.0306019454050588, 0.96721553352080747},
+        {1.0520921981404239, 1.0396272725601101},
+        {1.0584722374323174, 1.0751199372861198},
+        {1.0601527899993182, 1.0858397486132754},
+        {1.060579442804376, 1.088677214564755},
+        {1.0606864081045293, 1.0893984401513424},
+        {1.0607130883216702, 1.0895794969106423},
+        {1.0607196249758206, 1.0896247121351024},
+        {1.0607211480383256, 1.0896359110333844},
+        {1.0607214270261311, 1.0896385851946324},
+        {1.0607213820201247, 1.0896391418739408},
+    },
+    {   /* FILTER_53 */
+        {1, 1},
+        {0.74999997432859367, 1.4374998875762004},
+        {0.6875, 0.921875},
+        {0.67187501585682508, 0.79296882213342301},
+        {0.66796878632158174, 0.76074229716323827},
+        {0.66699223240730743, 0.75268567732821157},
+        {0.66674809863616469, 0.75067154447971318},
+        {0.66668707204654187, 0.75016802823469708},
+        {0.66667182719834539, 0.75004216579585004},
+        {0.66666802163510508, 0.75001070701107475},
+        {0.66666708216705839, 0.750002851882698},
+        {0.66666685861229069, 0.75000090179248502},
+        {0.66666681495159386, 0.75000042410961942},
+    },
+};
+
+/* How the table was made: an impulse in the middle of the band of a long
+   signal (so the borders do not matter), inverse transformed. */
 #define GAIN_N (1 << 18)
-static double g1[2][DWT_MAX_LEVELS + 1][2];
-static int g1_ready[2];
 
 static void inverse_1d(float *x, int n, int levels, const Lifting *L, float *tmp)
 {
@@ -242,36 +278,26 @@ static void inverse_1d(float *x, int n, int levels, const Lifting *L, float *tmp
     }
 }
 
-static void compute_gains(int filter)
+double dwt_gain_measured(int filter, int level, int hi)
 {
+    if (level == 0) return 1.0;     /* no transform (the LL band of 0 levels) */
     const Lifting *L = &LIFT[filter];
-    float *x = malloc((size_t)GAIN_N * sizeof *x), *tmp = malloc((size_t)GAIN_N * sizeof *tmp);
+    float *x = calloc((size_t)GAIN_N, sizeof *x), *tmp = malloc((size_t)GAIN_N * sizeof *tmp);
     if (!x || !tmp) abort();
-    g1[filter][0][0] = g1[filter][0][1] = 1.0;   /* level 0 = no transform (the LL band of 0 levels) */
-    for (int level = 1; level <= DWT_MAX_LEVELS; level++) {
-        int lo_len = GAIN_N >> level;                  /* GAIN_N is a power of two */
-        for (int hi = 0; hi <= 1; hi++) {
-            memset(x, 0, (size_t)GAIN_N * sizeof *x);
-            /* low band of split `level` starts at 0, its high band at lo_len */
-            x[(hi ? lo_len : 0) + lo_len / 2] = 1.0f;
-            inverse_1d(x, GAIN_N, level, L, tmp);
-            double e = 0;
-            for (int i = 0; i < GAIN_N; i++) e += (double)x[i] * x[i];
-            g1[filter][level][hi] = e;
-        }
-    }
+    int lo_len = GAIN_N >> level;                  /* GAIN_N is a power of two */
+    /* low band of split `level` starts at 0, its high band at lo_len */
+    x[(hi ? lo_len : 0) + lo_len / 2] = 1.0f;
+    inverse_1d(x, GAIN_N, level, L, tmp);
+    double e = 0;
+    for (int i = 0; i < GAIN_N; i++) e += (double)x[i] * x[i];
     free(x);
     free(tmp);
+    return e;
 }
 
 double dwt_gain(int filter, int level, int orient)
 {
-    #pragma omp critical(dwt_gain)
-    if (!g1_ready[filter]) {
-        compute_gains(filter);
-        g1_ready[filter] = 1;
-    }
     int hh = (orient == BAND_HL || orient == BAND_HH);   /* high horizontally */
     int hv = (orient == BAND_LH || orient == BAND_HH);   /* high vertically */
-    return g1[filter][level][hh] * g1[filter][level][hv];
+    return G1[filter][level][hh] * G1[filter][level][hv];
 }

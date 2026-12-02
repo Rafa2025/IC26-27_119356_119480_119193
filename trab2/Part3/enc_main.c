@@ -99,7 +99,7 @@ int main(int argc, char **argv)
             double t = real(argv[++i]);
             if (!(t >= -0.5 && t < 0.5)) usage();
             p.theta = (int)lrint(t * THETA_SCALE);
-            if (p.theta > 127) p.theta = 127;
+            if (p.theta > THETA_MAX) p.theta = THETA_MAX;
         }
         else if (!strcmp(a, "-v")) verbose = 1;
         else if (!strcmp(a, "-rows") && more) raw.rows = (uint32_t)num(argv[++i], 1), raw_given = 1;

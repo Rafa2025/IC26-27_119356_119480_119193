@@ -185,6 +185,34 @@ def real_images(b, folder, tmp, quick):
                 n += 1
                 print(f"   {os.path.basename(f)[:44]:44s} {q:6d} {r[0]:7.4f} {r[1]:7.2f} {r[2]:6.2f} {r[3]:6.2f}")
     print(f"   {n} round trips done")
+    sixteen_bit(b, folder, tmp)
+
+
+def sixteen_bit(b, folder, tmp):
+    """The dataset has 16-bit samples only as RAW: make real-size 16-bit PGM
+    and PPM from it (the assignment requires them) and run them through the
+    rate control like the other images."""
+    made = []
+    raws = sorted(f for f in os.listdir(os.path.join(folder, "imgs-raw16")) if "1x1124x1124" in f)
+    if raws:
+        v = np.fromfile(os.path.join(folder, "imgs-raw16", raws[0]), ">u2")
+        made.append(("raw16 as PGM 16-bit, 1124x1124", pnm("P5", 1124, 1124, 65535, v.astype(">u2").tobytes())))
+    src = os.path.join(folder, "imgs-ppm", "peppers.ppm")
+    if os.path.exists(src):
+        a, f = read_img(src)
+        v = a.astype(np.uint32) * 257          # 8 -> 16 bits, full range
+        made.append(("peppers as PPM 16-bit", pnm("P6", f["cols"], f["rows"], 65535, v.astype(">u2").tobytes())))
+        g = a.reshape(f["rows"], f["cols"], 3)[:, :, 1].astype(np.uint32) * 16   # 12-bit values
+        made.append(("peppers green as PGM maxval 4095", pnm("P5", f["cols"], f["rows"], 4095, g.astype(">u2").tobytes())))
+    print(f"   {len(made)} real-size 16-bit PNM images, q = 25 and 75")
+    for name, data in made:
+        p = os.path.join(tmp, "sixteen.pnm")
+        with open(p, "wb") as o:
+            o.write(data)
+        for q in (25, 75):
+            r = roundtrip(b, p, tmp, ["-q", str(q)], name)
+            if r:
+                print(f"   {name[:44]:44s} {q:6d} {r[0]:7.4f} {r[1]:7.2f} {r[2]:6.2f} {r[3]:6.2f}")
 
 
 # ------------------------------------------------------------------ 2. synthetic

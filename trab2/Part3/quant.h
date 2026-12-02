@@ -39,6 +39,17 @@ static inline double band_step(const Layout *L, double step, int c, int b)
     return step / sqrt(L->gain[b] * L->weight[c]);
 }
 
+/* Experiment A5: rounding offset of the LL band (-1 = the same R as the
+   other bands). LL values are almost never zero, so a dead zone there only
+   adds error. */
+#ifndef R_LL
+#define R_LL (-1)
+#endif
+static inline float band_R(const Band *B, float R)
+{
+    return (R_LL >= 0 && B->orient == BAND_LL) ? (float)R_LL : R;
+}
+
 static inline int32_t quant_one(float v, float inv_step, float r)
 {
     float a = floorf(fabsf(v) * inv_step + r);
@@ -54,11 +65,16 @@ static inline float dequant_one(int32_t q, float step, float theta)
 
 /*
  * Reconstruction offset per band (decision X5): the encoder sends, for every
- * band with a non-zero value, the code t = round(256 * mean(|c|/step_b - |q|))
- * over its non-zero values (the centroid), clamped to -128..127; the decoder
- * uses theta = t / 256.
+ * band with a non-zero value, the code t = round(2^THETA_BITS * mean(|c|/step_b - |q|))
+ * over its non-zero values (the centroid), clamped to THETA_MIN..THETA_MAX
+ * (8 bits: -128..127); the decoder uses theta = t / 2^THETA_BITS.
  */
-#define THETA_SCALE 256
+#ifndef THETA_BITS
+#define THETA_BITS  8           /* experiment C: 6 / 8 */
+#endif
+#define THETA_SCALE (1 << THETA_BITS)
+#define THETA_MIN   (-(1 << (THETA_BITS - 1)))
+#define THETA_MAX   ((1 << (THETA_BITS - 1)) - 1)
 #define THETA_AUTO  (-1000)     /* "choose per band" (otherwise a forced code) */
 
 /* What quantizing one band at one step gives, for the error estimate:
@@ -75,11 +91,16 @@ typedef struct {
 void band_quant(const float *src, int32_t *dst, int w, const Band *B, float step_b, float R,
                 double *rowbuf, BandStats *st);
 
+/* The statistics of band B for values already quantized in q (after RDOQ
+   changed some): the same sums as band_quant. */
+void band_stats_q(const float *src, const int32_t *q, int w, const Band *B, float step_b,
+                  double *rowbuf, BandStats *st);
+
 static inline int theta_code(const BandStats *s)
 {
     if (s->n == 0) return 0;
     double t = round(s->sd / s->n * THETA_SCALE);
-    return t < -128 ? -128 : t > 127 ? 127 : (int)t;
+    return t < THETA_MIN ? THETA_MIN : t > THETA_MAX ? THETA_MAX : (int)t;
 }
 
 static inline float theta_value(int code) { return (float)code / THETA_SCALE; }
@@ -92,7 +113,9 @@ static inline double band_se(const BandStats *s, double step_b, double theta)
 
 /* Default levels for a w x h image: split until the low band is at most
    LEVELS_MIN_LL pixels on its longer side, capped at LEVELS_CAP. */
-#define LEVELS_MIN_LL 32
+#ifndef LEVELS_MIN_LL
+#define LEVELS_MIN_LL 32        /* experiment C: 16 / 32 / 64 */
+#endif
 #define LEVELS_CAP    6
 int default_levels(int w, int h);
 

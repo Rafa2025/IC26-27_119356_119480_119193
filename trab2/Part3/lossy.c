@@ -41,38 +41,66 @@ static int fail(char *err, const char *msg)
    the decoder: the same code on the same values gives the same image. */
 
 /* Quantize every band at this step; theta[c][b] gets the offset code
-   (forced, or the band's centroid). */
-static void quantize(const Layout *L, float *const coef[3], double step, float R, int theta_mode,
-                     int32_t *q[3], int theta[3][3 * DWT_MAX_LEVELS + 1], double *rowbuf)
+   (forced, or the band's centroid). With RDOQ (encoder only, cc != NULL) the
+   coder then zeroes the values that are cheaper as 0, and the centroids are
+   measured again on what is left. */
+static int quantize(const Layout *L, float *const coef[3], double step, float R, int theta_mode,
+                    int32_t *q[3], int theta[3][3 * DWT_MAX_LEVELS + 1], double *rowbuf, CoefCoder *cc)
 {
+    float st[3][3 * DWT_MAX_LEVELS + 1];
     for (int c = 0; c < L->nc; c++)
         for (int b = 0; b < L->nbands; b++) {
             const Band *B = &L->band[b];
             BandStats s;
-            band_quant(coef[c], q[c], L->cols, B, (float)band_step(L, step, c, b), R, rowbuf, &s);
+            st[c][b] = (float)band_step(L, step, c, b);
+            band_quant(coef[c], q[c], L->cols, B, st[c][b], band_R(B, R), rowbuf, &s);
             theta[c][b] = theta_mode == THETA_AUTO ? theta_code(&s) : theta_mode;
         }
+    if (!cc || RDOQ_K <= 0) return 0;
+    if (cc_rdoq(cc, q, coef, (const float (*)[3 * DWT_MAX_LEVELS + 1])st, RDOQ_K)) return -1;
+    if (theta_mode == THETA_AUTO)
+        for (int c = 0; c < L->nc; c++)
+            for (int b = 0; b < L->nbands; b++) {
+                BandStats s;
+                band_stats_q(coef[c], q[c], L->cols, &L->band[b], st[c][b], rowbuf, &s);
+                theta[c][b] = theta_code(&s);
+            }
+    return 0;
 }
 
+/* Dequantize and inverse transform IN PLACE (decision B1): each buffer q[c]
+   holds int32 values on entry and the float plane of the component on exit
+   (same size, element by element: each value is read as int32 before its
+   float is stored, through memcpy, which allocated memory allows). */
 static void reconstruct(const Layout *L, int32_t *const q[3], double step,
-                        const int theta[3][3 * DWT_MAX_LEVELS + 1], Planes *rec)
+                        const int theta[3][3 * DWT_MAX_LEVELS + 1])
 {
     int w = L->cols;
     for (int c = 0; c < L->nc; c++) {
         for (int b = 0; b < L->nbands; b++) {
             const Band *B = &L->band[b];
             float st = (float)band_step(L, step, c, b), th = theta_value(theta[c][b]);
-            const int32_t *src = q[c];
-            float *dst = rec->c[c];
+            int32_t *buf = q[c];
             #pragma omp parallel for schedule(static)
             for (int y = B->y0; y < B->y0 + B->h; y++)
                 for (int x = B->x0; x < B->x0 + B->w; x++) {
                     size_t i = (size_t)y * w + x;
-                    dst[i] = dequant_one(src[i], st, th);
+                    float v = dequant_one(buf[i], st, th);
+                    memcpy(&buf[i], &v, sizeof v);
                 }
         }
-        dwt_inverse(rec->c[c], L->cols, L->rows, L->levels, L->filter);
+        dwt_inverse((float *)q[c], L->cols, L->rows, L->levels, L->filter);
     }
+}
+
+/* The reconstructed planes in the buffers q[] (after reconstruct). */
+static Planes planes_view(const Layout *L, int colour, const float klt[3][3], uint32_t maxval,
+                          int32_t *const q[3])
+{
+    Planes v = {L->rows, L->cols, L->nc, L->nc == 3 ? colour : COLOUR_NONE, {{0}}, maxval,
+                {(float *)q[0], (float *)q[1], (float *)q[2]}};
+    memcpy(v.klt, klt, sizeof v.klt);
+    return v;
 }
 
 static int alloc_q(int32_t *q[3], int nc, size_t n)
@@ -150,48 +178,136 @@ double lossy_quality_db(int quality, int bpp)
     return pmin + (pmax - pmin) * (quality - 1) / 99.0;
 }
 
-/* Everything one trial step needs; the last trial's result stays in q, theta, out. */
+/* RDOQ only ever lowers a magnitude by exactly 1 (+-1 -> 0, 2 -> 1, and zero
+   blocks hold only +-1), so its result is the plain quantization plus a map of
+   where it lowered: 1 bit per sample. The encoder keeps that map for the
+   trials that can become the final step, and rebuilds the final values from it
+   without a second RDOQ pass (decision B1). */
+static void rdo_map_make(const Layout *L, float *const coef[3], int32_t *const q[3], double step,
+                         float R, uint8_t *map, size_t rowbytes)
+{
+    memset(map, 0, (size_t)L->nc * L->rows * rowbytes);
+    for (int c = 0; c < L->nc; c++)
+        for (int b = 0; b < L->nbands; b++) {
+            const Band *B = &L->band[b];
+            float inv = 1.0f / (float)band_step(L, step, c, b), r = band_R(B, R);
+            #pragma omp parallel for schedule(static)
+            for (int y = B->y0; y < B->y0 + B->h; y++) {
+                uint8_t *m = map + ((size_t)c * L->rows + y) * rowbytes;
+                const float *src = coef[c] + (size_t)y * L->cols;
+                const int32_t *qq = q[c] + (size_t)y * L->cols;
+                for (int x = B->x0; x < B->x0 + B->w; x++)
+                    if (qq[x] != quant_one(src[x], inv, r)) m[x >> 3] |= (uint8_t)(1u << (x & 7));
+            }
+        }
+}
+
+/* Quantize at this step and apply a map: the RDOQ result, without RDOQ. */
+static void rdo_map_apply(const Layout *L, float *const coef[3], int32_t *q[3], double step, float R,
+                          int theta_mode, int theta[3][3 * DWT_MAX_LEVELS + 1], double *rowbuf,
+                          const uint8_t *map, size_t rowbytes)
+{
+    quantize(L, coef, step, R, theta_mode, q, theta, rowbuf, NULL);
+    for (int c = 0; c < L->nc; c++) {
+        #pragma omp parallel for schedule(static)
+        for (int y = 0; y < L->rows; y++) {
+            const uint8_t *m = map + ((size_t)c * L->rows + y) * rowbytes;
+            int32_t *qq = q[c] + (size_t)y * L->cols;
+            for (int x = 0; x < L->cols; x++)
+                if (m[x >> 3] >> (x & 7) & 1) qq[x] += qq[x] > 0 ? -1 : 1;
+        }
+        if (theta_mode == THETA_AUTO)
+            for (int b = 0; b < L->nbands; b++) {
+                BandStats s;
+                band_stats_q(coef[c], q[c], L->cols, &L->band[b], (float)band_step(L, step, c, b), rowbuf, &s);
+                theta[c][b] = theta_code(&s);
+            }
+    }
+}
+
+/* Everything one trial step needs. The buffers q[] are reused by every trial
+   (quantized values, then the reconstruction); each trial's PSNR and the
+   CRC-32 of its decoded image are kept, so the final step needs no second
+   reconstruction, and with RDOQ the lowered-value maps of the two trials that
+   can be final (the largest step that reached the target, and the last one). */
+#define MAX_TRIALS 64
 typedef struct {
     const Image *im;
     const Layout *L;
     float *const *coef;
     float R;
     int theta_mode;
+    int colour;
+    const float (*klt)[3];
     int32_t **q;
     int (*theta)[3 * DWT_MAX_LEVELS + 1];
-    Planes *rec;
-    uint16_t *out;
     double *rowbuf;
-    double last_step;
+    CoefCoder *cc;          /* for RDOQ */
     int decodes;
+    int oom;
+    double step[MAX_TRIALS], psnr[MAX_TRIALS];
+    uint32_t crc[MAX_TRIALS];
+    double target;          /* -inf for a fixed step */
+    uint8_t *map[3];        /* RDOQ maps (NULL without RDOQ) */
+    double map_step[3];     /* step of each map, 0 = free */
+    double best, last;      /* steps whose maps are kept */
+    size_t rowbytes;
 } Trial;
 
 /* Quantize at this step and rebuild the image exactly as the decoder will. */
 static double trial_psnr(void *ctx, double step)
 {
     Trial *t = ctx;
-    quantize(t->L, t->coef, step, t->R, t->theta_mode, t->q, t->theta, t->rowbuf);
-    reconstruct(t->L, t->q, step, (const int (*)[3 * DWT_MAX_LEVELS + 1])t->theta, t->rec);
-    planes_to_samples(t->rec, t->out);
-    t->last_step = step;
-    t->decodes++;
-    return psnr_samples(t->im->pix, t->out, (uint64_t)t->L->rows * t->L->cols * t->L->nc, t->im->bpp);
+    const Layout *L = t->L;
+    if (quantize(L, t->coef, step, t->R, t->theta_mode, t->q, t->theta, t->rowbuf, t->cc)) t->oom = 1;
+    int slot = -1;
+    if (t->map[0]) {        /* a slot whose map is neither the best's nor the last's */
+        for (int s = 0; s < 3 && slot < 0; s++)
+            if (t->map_step[s] == 0 || (t->map_step[s] != t->best && t->map_step[s] != t->last)) slot = s;
+        rdo_map_make(L, t->coef, t->q, step, t->R, t->map[slot], t->rowbytes);
+        t->map_step[slot] = step;
+    }
+    reconstruct(L, t->q, step, (const int (*)[3 * DWT_MAX_LEVELS + 1])t->theta);
+    Planes v = planes_view(L, t->colour, t->klt, t->im->maxval, t->q);
+    double psnr = psnr_from_se(planes_compare(&v, t->im->pix), (uint64_t)L->rows * L->cols * L->nc,
+                               t->im->bpp);
+    /* the CRC only for a step that can be the final one (it reached the
+       target); otherwise the final step is tried again (never in practice) */
+    uint32_t crc = 0;
+    int have_crc = psnr >= t->target;
+    if (have_crc && planes_crc(&v, &crc)) t->oom = 1;
+    int k = t->decodes++ % MAX_TRIALS;
+    t->step[k] = have_crc ? step : -step;      /* -step: no CRC (trial_find skips it) */
+    t->psnr[k] = psnr;
+    t->crc[k] = crc;
+    t->last = step;
+    if (psnr >= t->target && step > t->best) t->best = step;
+    return psnr;
+}
+
+/* PSNR and CRC of a step already tried; 0 if it was not. */
+static int trial_find(const Trial *t, double step, double *psnr, uint32_t *crc)
+{
+    int n = t->decodes < MAX_TRIALS ? t->decodes : MAX_TRIALS;
+    for (int k = 0; k < n; k++)
+        if (t->step[k] == step) { *psnr = t->psnr[k]; *crc = t->crc[k]; return 1; }
+    return 0;
 }
 
 int lossy_encode(const Image *im, const LossyParams *p, FILE *f, LossyStats *st, char *err)
 {
     int rc = -1;
-    Planes P = {0}, rec = {0};
+    Planes P = {0};
     int32_t *q[3] = {NULL, NULL, NULL};
     CoefCoder cc = {0};
-    uint16_t *out = NULL;
     double *rowbuf = NULL;
+    uint8_t *rdomap[3] = {NULL, NULL, NULL};
     RcEnc *e = NULL;
 
     int fixed = p->step > 0;
     if (fixed ? !isfinite(p->step) || p->step > 1e30 : !(p->target_db > 0) || !isfinite(p->target_db))
         return fail(err, fixed ? "invalid step" : "invalid target PSNR");
-    if (p->theta != THETA_AUTO && (p->theta < -128 || p->theta > 127)) return fail(err, "theta must be in [-0.5, 0.5)");
+    if (p->theta != THETA_AUTO && (p->theta < THETA_MIN || p->theta > THETA_MAX)) return fail(err, "theta must be in [-0.5, 0.5)");
     if (!(p->R >= 0 && p->R <= 0.5f)) return fail(err, "R must be in [0, 0.5]");
     if (im->rows > (1u << 24) || im->cols > (1u << 24)) return fail(err, "image too large");
 
@@ -205,37 +321,56 @@ int lossy_encode(const Image *im, const LossyParams *p, FILE *f, LossyStats *st,
     layout_init(&L, h, w, nc, colour, levels, p->filter);
     for (int c = 0; c < nc; c++) dwt_forward(P.c[c], w, h, levels, p->filter);
 
+    /* Memory (decision B1): the original samples (2 bytes per sample), the
+       transformed planes P (4) and one int32 buffer per component (4) that
+       every trial uses for the quantized values and then, in place, for the
+       reconstruction. 10 bytes per sample. */
     size_t npix = (size_t)w * h;
-    uint64_t ns = (uint64_t)npix * nc;
     if (alloc_q(q, nc, npix)) goto oom;
-    if (planes_alloc(&rec, h, w, nc, colour, im->maxval)) goto oom;
-    memcpy(rec.klt, P.klt, sizeof rec.klt);
     float klt[3][3];
     memcpy(klt, P.klt, sizeof klt);
-    if (!(out = malloc(ns * sizeof *out))) goto oom;
     if (!(rowbuf = malloc(4 * (size_t)h * sizeof *rowbuf))) goto oom;
     if (cc_init(&cc, &L)) goto oom;
 
-    Trial t = {im, &L, P.c, p->R, p->theta, q, cc.theta, &rec, out, rowbuf, 0, 0};
+    Trial t = {.im = im, .L = &L, .coef = P.c, .R = p->R, .theta_mode = p->theta, .colour = colour,
+               .klt = (const float (*)[3])klt, .q = q, .theta = cc.theta, .rowbuf = rowbuf, .cc = &cc,
+               .target = fixed ? -INFINITY : p->target_db, .rowbytes = ((size_t)w + 7) / 8};
+    if (RDOQ_K > 0)
+        for (int s = 0; s < 3; s++)
+            if (!(t.map[s] = rdomap[s] = malloc((size_t)nc * h * t.rowbytes))) goto oom;
     RateCtl rcl = {&L, P.c, p->R, p->theta, (double)((1u << im->bpp) - 1), p->target_db,
                    0, 0, rowbuf, trial_psnr, &t, NULL};
     int estimates = 0;
     rcl.estimates = &estimates;
     rcl.min_step = rcl.peak * 1e-6;
     rcl.max_step = rcl.peak * 64;
-    double step, psnr;
-    if (fixed) {
-        step = (float)p->step;      /* the decoder only knows the step as a float32 */
-        psnr = trial_psnr(&t, step);
-    } else {
-        step = ratectl_find_step(&rcl, &psnr);
-        if (t.last_step != step) psnr = trial_psnr(&t, step);   /* leave q, theta, out at this step */
-        if (psnr < p->target_db)
-            fprintf(stderr, "warning: target %.2f dB not reached, got %.2f dB\n", p->target_db, psnr);
+    double step, psnr = 0;
+    uint32_t crc = 0;
+    if (fixed) step = (float)p->step;      /* the decoder only knows the step as a float32 */
+    else step = ratectl_find_step(&rcl, &psnr);
+    if (!trial_find(&t, step, &psnr, &crc)) {
+        t.target = -INFINITY;          /* this one needs its CRC whatever its PSNR */
+        trial_psnr(&t, step);
+        trial_find(&t, step, &psnr, &crc);
+    }
+    if (!fixed && psnr < p->target_db)
+        fprintf(stderr, "warning: target %.2f dB not reached, got %.2f dB\n", p->target_db, psnr);
+    /* the buffers hold a reconstruction now: quantize the chosen step again
+       (the same code on the same values gives the same q and theta), with
+       RDOQ from the step's map */
+    if (t.oom) goto oom;
+    int slot = -1;
+    for (int s = 0; s < 3 && t.map[0]; s++)
+        if (t.map_step[s] == step) slot = s;
+    if (slot >= 0)
+        rdo_map_apply(&L, P.c, q, step, p->R, p->theta, cc.theta, rowbuf, t.map[slot], t.rowbytes);
+    else if (quantize(&L, P.c, step, p->R, p->theta, q, cc.theta, rowbuf, &cc)) goto oom;
+    for (int s = 0; s < 3; s++) {
+        free(rdomap[s]);
+        rdomap[s] = NULL;
     }
     double est = st ? ratectl_estimate(&rcl, step) : 0;
     planes_free(&P);
-    planes_free(&rec);
 
     uint8_t hdr[LOSSY_HEADER];
     memcpy(hdr, "IC3W", 4);
@@ -251,7 +386,7 @@ int lossy_encode(const Image *im, const LossyParams *p, FILE *f, LossyStats *st,
     put_u32(hdr + 16, im->cols);
     put_u32(hdr + 20, im->maxval);
     put_f32(hdr + 24, (float)step);
-    put_u32(hdr + 28, samples_crc(out, ns));
+    put_u32(hdr + 28, crc);
     if (fwrite(hdr, 1, sizeof hdr, f) != sizeof hdr) { fail(err, "write error"); goto done; }
     if (colour == COLOUR_KLT) {
         uint8_t mb[KLT_BYTES];
@@ -279,13 +414,12 @@ int lossy_encode(const Image *im, const LossyParams *p, FILE *f, LossyStats *st,
 oom:
     fail(err, "out of memory");
 done:
+    for (int s = 0; s < 3; s++) free(rdomap[s]);
     free(e);
-    free(out);
     free(rowbuf);
     cc_free(&cc);
     free_q(q);
     planes_free(&P);
-    planes_free(&rec);
     return rc;
 }
 
@@ -331,7 +465,6 @@ int lossy_decode(const uint8_t *data, size_t n, Image *im, char *err)
     int rc = -1;
     int w = (int)cols, h = (int)rows;
     size_t npix = (size_t)w * h;
-    Planes rec = {0};
     int32_t *q[3] = {NULL, NULL, NULL};
     CoefCoder cc = {0};
     RcDec d;
@@ -341,12 +474,10 @@ int lossy_decode(const uint8_t *data, size_t n, Image *im, char *err)
     if (alloc_q(q, nc, npix) || cc_init(&cc, &L)) goto oom;
     rc_dec_init(&d, data + off, n - off);
     if (cc_decode(&cc, &d, q) || rc_dec_finish(&d)) { fail(err, "damaged or truncated compressed data"); goto done; }
-    if (planes_alloc(&rec, h, w, nc, colour, maxval)) goto oom;
-    memcpy(rec.klt, klt, sizeof klt);
-    reconstruct(&L, q, step, (const int (*)[3 * DWT_MAX_LEVELS + 1])cc.theta, &rec);
+    /* memory (B1): the int32 buffers become the reconstruction in place, then
+       the samples: 6 bytes per sample */
+    reconstruct(&L, q, step, (const int (*)[3 * DWT_MAX_LEVELS + 1])cc.theta);
     cc_free(&cc);
-    free_q(q);
-    q[0] = q[1] = q[2] = NULL;
 
     im->kind = kind;
     im->rows = rows;
@@ -356,7 +487,10 @@ int lossy_decode(const uint8_t *data, size_t n, Image *im, char *err)
     im->big_endian = be;
     im->maxval = maxval;
     if (!(im->pix = malloc(npix * nc * sizeof *im->pix))) goto oom;
+    Planes rec = planes_view(&L, colour, (const float (*)[3])klt, maxval, q);
     planes_to_samples(&rec, im->pix);
+    free_q(q);
+    q[0] = q[1] = q[2] = NULL;
     if (samples_crc(im->pix, (uint64_t)npix * nc) != crc) {
         fail(err, "CRC mismatch, the compressed file is damaged");
         goto done;
@@ -377,6 +511,5 @@ done:
     if (rc) img_free(im);
     cc_free(&cc);
     free_q(q);
-    planes_free(&rec);
     return rc;
 }

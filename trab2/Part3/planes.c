@@ -38,23 +38,82 @@ int planes_from_image(const Image *im, int colour, Planes *p)
     return 0;
 }
 
+/* clamp in float first: also turns a NaN from damaged data into 0 */
+static inline uint16_t to_sample(float v, float mid, float top)
+{
+    return (uint16_t)lrintf(fminf(fmaxf(v + mid, 0.0f), top));
+}
+
+static void inverse_colour(Planes *p)
+{
+    size_t n = (size_t)p->rows * p->cols;
+    if (p->colour == COLOUR_ICT) ict_inverse(p->c[0], p->c[1], p->c[2], n);
+    if (p->colour == COLOUR_KLT) mat_inverse(p->c[0], p->c[1], p->c[2], n, (const float (*)[3])p->klt);
+}
+
 void planes_to_samples(Planes *p, uint16_t *out)
 {
     size_t n = (size_t)p->rows * p->cols;
     int nc = p->nc;
-    if (p->colour == COLOUR_ICT) ict_inverse(p->c[0], p->c[1], p->c[2], n);
-    if (p->colour == COLOUR_KLT) mat_inverse(p->c[0], p->c[1], p->c[2], n, (const float (*)[3])p->klt);
+    inverse_colour(p);
     float mid = mid_value(p->maxval), top = (float)p->maxval;
     for (int c = 0; c < nc; c++) {
         const float *src = p->c[c];
         uint16_t *dst = out + c;
         #pragma omp parallel for schedule(static)
-        for (size_t i = 0; i < n; i++) {
-            /* clamp in float first: also turns a NaN from damaged data into 0 */
-            float v = fminf(fmaxf(src[i] + mid, 0.0f), top);
-            dst[i * nc] = (uint16_t)lrintf(v);
-        }
+        for (size_t i = 0; i < n; i++) dst[i * nc] = to_sample(src[i], mid, top);
     }
+}
+
+uint64_t planes_compare(Planes *p, const uint16_t *orig)
+{
+    int nc = p->nc, w = p->cols;
+    inverse_colour(p);
+    float mid = mid_value(p->maxval), top = (float)p->maxval;
+    uint64_t s = 0;
+    #pragma omp parallel for reduction(+ : s) schedule(static)
+    for (int y = 0; y < p->rows; y++)
+        for (int c = 0; c < nc; c++) {
+            const float *src = p->c[c] + (size_t)y * w;
+            const uint16_t *o = orig + (size_t)y * w * nc + c;
+            for (int x = 0; x < w; x++) {
+                int64_t d = (int64_t)to_sample(src[x], mid, top) - o[(size_t)x * nc];
+                s += (uint64_t)(d * d);
+            }
+        }
+    return s;
+}
+
+int planes_crc(const Planes *p, uint32_t *crc)
+{
+    int nc = p->nc, w = p->cols;
+    float mid = mid_value(p->maxval), top = (float)p->maxval;
+    /* the CRC is a serial chain: one row of samples at a time, in file order */
+    uint8_t *row = malloc((size_t)w * nc * 2);
+    uint32_t r = 0;
+    if (!row) return -1;
+    for (int y = 0; y < p->rows; y++) {
+        for (int c = 0; c < nc; c++) {
+            const float *src = p->c[c] + (size_t)y * w;
+            for (int x = 0; x < w; x++) {
+                uint16_t v = to_sample(src[x], mid, top);
+                size_t k = 2 * ((size_t)x * nc + c);
+                row[k] = (uint8_t)v;
+                row[k + 1] = (uint8_t)(v >> 8);
+            }
+        }
+        r = crc32_update(r, row, (size_t)w * nc * 2);
+    }
+    free(row);
+    *crc = r;
+    return 0;
+}
+
+double psnr_from_se(uint64_t se, uint64_t n, int bpp)
+{
+    if (se == 0) return INFINITY;
+    double peak = (double)((1u << bpp) - 1);
+    return 10.0 * log10(peak * peak / ((double)se / (double)n));
 }
 
 void planes_free(Planes *p)

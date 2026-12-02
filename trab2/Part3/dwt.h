@@ -51,4 +51,8 @@ int dwt_bands(int w, int h, int levels, Band *out);
    error a unit error in that coefficient causes in the image. */
 double dwt_gain(int filter, int level, int orient);
 
+/* The 1-D gain the table of dwt_gain holds (hi: 0 low band, 1 high band),
+   measured again (slow; for test_dwt). */
+double dwt_gain_measured(int filter, int level, int hi);
+
 #endif /* DWT_H */

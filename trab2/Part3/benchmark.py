@@ -13,6 +13,8 @@ one MSE over all samples):
   JPEG 2000   opj_compress -I (irreversible 9/7) -r ratio for 13 target rates
   JPEG XL     cjxl -d distance (libjxl, default effort 7; 16 bits: smaller
               distances, its lossy mode saturates near 84 dB there)
+  JPEG XL e9  the same at effort 9 (its strongest practical setting; libjxl
+              0.11 has no switch to turn off its perceptual tuning)
 JPEG is 8-bit only here (libjpeg-turbo), so it is left out of raw16. RAW
 images are given to the others as 16-bit PGM.
 
@@ -28,7 +30,12 @@ images are given to the others as 16-bit PGM.
    single-threaded (OMP_NUM_THREADS=1, --num_threads=0, OPJ_NUM_THREADS=1);
    the fastest run counts (wall clock, perf_counter). Memory = peak resident
    set (GNU time %M). Our codec is also timed with its default threads (at most 4).
+4. Per-image spread: our BD-rate against every other codec, image by image:
+   mean, worst, best, and on how many images we are smaller.
 Tables are printed and written to exp/benchmark.md.
+
+  --codecs ours --points results/bench_points.csv
+      re-runs only our codec and reuses the other codecs' points.
 """
 import argparse
 import glob
@@ -47,7 +54,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 EXP = os.path.join(HERE, "exp")
 OFF16 = 20 * math.log10(65535 / 255)
 ONE = dict(os.environ, OMP_NUM_THREADS="1", OPJ_NUM_THREADS="1")
-CODECS = ["ours", "JPEG", "JPEG 444", "JPEG 2000", "JPEG XL"]
+CODECS = ["ours", "JPEG", "JPEG 444", "JPEG 2000", "JPEG XL", "JPEG XL e9"]
 REF = "JPEG 2000"
 
 
@@ -114,7 +121,7 @@ def sweep(codec, img):
     off = OFF16 if img["raw"] else 0
     if codec == "ours":
         return [f"{p + off:.2f}" for p in range(26, 51, 2)]
-    if codec.startswith("JPEG") and codec not in ("JPEG 2000", "JPEG XL"):
+    if codec in ("JPEG", "JPEG 444"):
         return [str(q) for q in (5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 98, 100)]
     if codec == "JPEG 2000":
         return [str(b) for b in (0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8)]   # target bpp
@@ -138,7 +145,8 @@ def commands(codec, img, par, comp, out, threads_all=False):
         _, bpp, _ = read_pnm_header(img["pnm"])
         return (["opj_compress", "-I", "-i", img["pnm"], "-o", comp, "-r", f"{bpp / float(par):.4f}"],
                 ["opj_decompress", "-i", comp, "-o", out])
-    return (["cjxl", img["pnm"], comp, "-d", par, "--num_threads=0", "--quiet"],
+    effort = ["-e", "9"] if codec == "JPEG XL e9" else []
+    return (["cjxl", img["pnm"], comp, "-d", par, *effort, "--num_threads=0", "--quiet"],
             ["djxl", comp, out, "--num_threads=0", "--quiet"])
 
 
@@ -154,7 +162,8 @@ def read_pnm_header(path):
 
 
 def ext(codec, img):
-    e = {"ours": ".icw", "JPEG": ".jpg", "JPEG 444": ".jpg", "JPEG 2000": ".j2k", "JPEG XL": ".jxl"}[codec]
+    e = {"ours": ".icw", "JPEG": ".jpg", "JPEG 444": ".jpg", "JPEG 2000": ".j2k", "JPEG XL": ".jxl",
+         "JPEG XL e9": ".jxl"}[codec]
     o = ".ppm" if read_pnm_header(img["pnm"])[0] == 3 else ".pgm"
     return e, o
 
@@ -225,6 +234,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--no-time", action="store_true", help="skip the time / memory runs")
     ap.add_argument("--points", help="reuse the R-D points of an earlier run (exp/bench_points.csv)")
+    ap.add_argument("--codecs", help="with --points: codecs to run again (comma-separated); "
+                                     "the others come from the points file")
     args = ap.parse_args()
     subprocess.run(["make", "-s", "-C", HERE, "img_lossy_enc", "img_lossy_dec"], check=True)
     os.makedirs(os.path.join(EXP, "tmp"), exist_ok=True)
@@ -238,7 +249,13 @@ def main():
             c, g, name, par, r, p = line.split(",")
             if name in byname:
                 pts.setdefault((c, name), []).append((par, float(r), float(p)))
-    tasks = [] if args.points else [(c, img, par) for img in imgs for c in CODECS
+    rerun = CODECS if not args.points else (args.codecs.split(",") if args.codecs else [])
+    for c in rerun:
+        if c not in CODECS:
+            raise SystemExit(f"unknown codec {c}")
+        for k in [k for k in pts if k[0] == c]:
+            del pts[k]
+    tasks = [(c, img, par) for img in imgs for c in rerun
              if not (img["raw"] and c in ("JPEG", "JPEG 444")) for par in sweep(c, img)]
     print(f"1. R-D sweep: {len(tasks)} points", flush=True)
 
@@ -252,7 +269,7 @@ def main():
                 pts.setdefault((c, img["name"]), []).append((par, *r))
             else:
                 print(f"   failed: {c} {img['name']} {par}")
-    with open(os.path.join(EXP, "bench_points.csv") if not args.points else os.devnull, "w") as f:
+    with open(os.path.join(EXP, "bench_points.csv") if tasks else os.devnull, "w") as f:
         f.write("codec,group,image,parameter,bpp,psnr\n")
         for img in imgs:
             for c in CODECS:
@@ -278,6 +295,21 @@ def main():
                 cell += f" ({len(v)}/{n_all})"
             cells.append(cell)
         lines.append(f"| {c} | " + " | ".join(cells) + " |")
+
+    lines += ["", f"## Per image: BD-rate of ours against each codec (%)", "",
+              "mean / worst / best over the images of the group; wins = images where ours is smaller.", "",
+              "| against | group | mean | worst | best | wins |", "|---|---|---|---|---|---|"]
+    for c in CODECS[1:]:
+        for g in groups:
+            off = OFF16 if g == "raw16" else 0
+            v = [bd_rate_lin([(r, p) for _, r, p in pts.get((c, i["name"]), [])],
+                             [(r, p) for _, r, p in pts.get(("ours", i["name"]), [])], 28 + off, 48 + off)
+                 for i in imgs if i["group"] == g]
+            n_all = len(v)
+            v = [x for x in v if math.isfinite(x)]
+            if v:
+                lines.append(f"| {c} | {g} | {np.mean(v):+.1f} | {max(v):+.1f} | {min(v):+.1f} "
+                             f"| {sum(x < 0 for x in v)}/{len(v)}" + (f" (of {n_all})" if len(v) < n_all else "") + " |")
 
     if not args.no_time:
         print("2. time and memory", flush=True)

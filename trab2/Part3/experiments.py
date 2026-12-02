@@ -60,8 +60,50 @@ EXPERIMENTS = {
     "X9": ("Sign coding", {"neighbour-sign contexts (base)": BASE, "direct bit": ({"SIGN_CTX": 0}, [])}),
     "M4": ("All M4 decisions against the M3 codec",
            {"M4 defaults (base)": BASE, "M3 (ICT, direct sign, R 0.4)": ({"SIGN_CTX": 0}, ["-c", "ict", "-R", "0.4"])}),
+    # ---- M5: improvements (A) and parameter sweeps for the report (C)
+    # A1-A12 were run with RDOQ and mixing off (RDOQ_K 0, MIX 0, the M4 codec); now
+    # both are the defaults, so "base" below means the M5 codec.
+    "M5": ("All M5 decisions against the M4 codec",
+           {"M5 defaults (base)": BASE, "M4 (no RDOQ, no mixing)": ({"RDOQ_K": 0, "MIX": 0}, [])}),
+    "B2": ("Cost of N independent stripes per band (own models, no context across borders; one stream still)",
+           {"1 stripe (base)": BASE, **{f"{n} stripes": ({"STRIPES": n}, []) for n in (2, 4, 8)}}),
+    "A1": ("Rate-distortion optimised quantization (RDOQ_K = lambda multiplier)",
+           {"off (base)": BASE, **{f"K {k}": ({"RDOQ_K": k}, []) for k in (0.5, 1, 1.5, 2, 3)}}),
+    "A1b": ("RDOQ: lambda multiplier x decisions (mode 1: +-1 -> 0; 2: also 2 -> 1; 4: also whole zero blocks)",
+            {"off (base)": BASE, **{f"K {k}, mode {m}": ({"RDOQ_K": k, "RDOQ_MODE": m}, [])
+                                    for k in (0.75, 1, 1.25) for m in (1, 3, 5, 7)}}),
+    "A12": ("RDOQ and mixing together", {
+        "off (base)": BASE, "RDOQ K 1 mode 7": ({"RDOQ_K": 1, "RDOQ_MODE": 7}, []),
+        "mix 5 / 8": ({"MIX": 1, "MIX_FAST": 5, "MIX_SLOW": 8}, []),
+        "both": ({"RDOQ_K": 1, "RDOQ_MODE": 7, "MIX": 1, "MIX_FAST": 5, "MIX_SLOW": 8}, [])}),
+    "A2b": ("Two-speed probability mixing, slower pairs",
+            {"one estimate, shift 6 (base)": BASE,
+             **{f"mix {f} / {s}": ({"MIX": 1, "MIX_FAST": f, "MIX_SLOW": s}, []) for f, s in ((5, 9), (6, 8), (6, 9))}}),
+    "A2": ("Two-speed probability mixing (fast / slow shift)",
+           {"one estimate, shift 6 (base)": BASE,
+            **{f"mix {f} / {s}": ({"MIX": 1, "MIX_FAST": f, "MIX_SLOW": s}, []) for f, s in ((4, 6), (4, 7), (5, 7), (4, 8), (5, 8))}}),
+    "A5": ("Rounding offset of the LL band", {"same as the others, 0.30 (base)": BASE,
+                                              **{f"R_LL {r}": ({"R_LL": r}, []) for r in (0.4, 0.5)}}),
+    "A8": ("Zero-block size", {"8x8 (base)": BASE, "4x4": ({"CC_ZB": 4}, []), "16x16": ({"CC_ZB": 16}, [])}),
+    "C1": ("Levels rule: low band at most N px", {"32 (base)": BASE, "16": ({"LEVELS_MIN_LL": 16}, []),
+                                                  "64": ({"LEVELS_MIN_LL": 64}, [])}),
+    "C2": ("Precision of the reconstruction offset theta", {"8 bits (base)": BASE, "6 bits": ({"THETA_BITS": 6}, [])}),
+    "C3": ("Unary bits before the Exp-Golomb escape", {"14 (base)": BASE, "8": ({"CC_NUNARY": 8}, []),
+                                                      "20": ({"CC_NUNARY": 20}, [])}),
+    "C4": ("Probability precision of the range coder", {"15 bits (base)": BASE, "12 bits": ({"RC_PROB_BITS": 12}, []),
+                                                        "16 bits": ({"RC_PROB_BITS": 16}, [])}),
+    "C5": ("Rate-control stop tolerance (dB above target)", {"0.03 (base)": BASE, "0.01": ({"CLOSE_DB": 0.01}, []),
+                                                             "0.05": ({"CLOSE_DB": 0.05}, [])}),
 }
 COLOUR_ONLY = {"X3"}
+
+# These were measured on the M4 codec (before RDOQ and mixing became the
+# defaults in M5): every variant, the base included, keeps them off unless it
+# sets them itself, so the tables can be reproduced.
+M4_BASED = {"X7", "A1", "A1b", "A12", "A2", "A2b", "A5", "A8", "C1", "C2", "C3", "C4", "C5"}
+for _x in M4_BASED:
+    _t, _v = EXPERIMENTS[_x]
+    EXPERIMENTS[_x] = (_t, {k: ({"RDOQ_K": 0, "MIX": 0, **f}, a) for k, (f, a) in _v.items()})
 
 
 # ------------------------------------------------------------------ images
