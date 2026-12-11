@@ -1,0 +1,489 @@
+\documentclass{article}
+\usepackage{graphicx} % Required for inserting images
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage[a4paper, margin=3cm]{geometry}
+\usepackage{tikz}
+\usetikzlibrary{positioning, arrows.meta}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+
+\newcommand{\tbd}{\textcolor{red}{\textbf{??}}}
+
+
+\title{Informação e Codificação - Miniprojeto 2}
+\author{André Silva \and Dinis Oliveira \and Rafael Ferreira}
+\date{December2026}
+
+
+\begin{document}
+
+\maketitle
+
+% Report 1: at most 12 pages, no code. Explain the main blocks, why they were
+% chosen, and include measurements (time, ratio, error) on several audio files.
+
+\section{Introduction and Methodology}
+\label{sec:intro}
+
+\tbd
+
+\section{Part 1}
+\label{sec:part1}
+
+\tbd
+
+\section{Lossless Image Codec}
+\label{sec:lossless}
+
+This section describes the lossless codec (\texttt{img\_lossless\_enc} /
+\texttt{img\_lossless\_dec}), the reasons behind each block and its results
+against JPEG-LS, JPEG-XL, PNG, xz and zstd.
+
+\subsection{Requirements, design approach and test set}
+\label{sec:ll-overview}
+
+The decoder must rebuild the original file \emph{byte for byte}: PGM, PPM and
+headerless RAW files, 8 or 16 bits per sample, including the original header
+(comments and whitespace), the maxval and the byte order of 16-bit samples. The
+codec is evaluated on compression ratio, speed and memory, so our goal was to
+clearly beat JPEG-LS, and to accept extra computation only where it brings a
+measurable gain in compression.
+
+Every design choice was made from measurements. We first prototyped the
+candidate predictors, colour transforms and context models in Python and
+estimated their exact cost with an adaptive model (Stage~0). Only then was the
+chosen design implemented in C. Run with a single tile, the C codec reproduces
+those estimates almost exactly (8-bit grayscale: 3.881 vs.\ 3.880 bpp estimated; 16-bit: 7.712 vs.\
+7.711; colour photos: 12.478 vs.\ 12.478), so the design tables in this section
+are reliable predictions of the final codec.
+
+Figure~\ref{fig:ll-blocks} shows the main blocks. After reading the file, the
+encoder chooses one of two paths: \emph{prediction} for grayscale and natural
+colour images, and \emph{palette} for colour images with at most 256 distinct
+colours. The image is split into independent tiles, each tile is coded with
+adaptive models and a range coder, and the tiles are stored in a container that
+also holds everything needed to rebuild the original file.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+    font=\small,
+    blk/.style={draw, rounded corners=2pt, minimum height=7mm, align=center, inner sep=3pt},
+    pred/.style={blk, fill=blue!8},
+    pal/.style={blk, fill=teal!10},
+    arr/.style={-{Stealth[length=2mm]}},
+    node distance=4mm and 5mm]
+  \node[blk] (rd) {Exact\\reader};
+  \node[blk, right=of rd] (sel) {Path\\selector};
+  \node[blk, right=of sel] (tile) {Tiles\\$512{\times}512$};
+  \node[pred, right=8mm of tile, yshift=7mm] (ct) {Colour\\transform};
+  \node[pred, right=of ct] (wgt) {WGT\\prediction};
+  \node[pred, right=of wgt] (ctx) {Context\\($8{\times}8$)};
+  \node[pred, below=of ctx, yshift=-1mm] (tok) {Token +\\raw bits};
+  \node[pal, right=8mm of tile, yshift=-12mm] (pb) {Palette\\build};
+  \node[pal, right=of pb] (im) {Index\\model};
+  \node[blk, below=of tok, yshift=-4mm] (rc) {Adaptive\\range coder};
+  \node[blk, left=of rc] (cont) {Container\\(CRC, tile table)};
+  \draw[arr] (rd) -- (sel);
+  \draw[arr] (sel) -- (tile);
+  \draw[arr] (tile.east) -- ++(3mm,0) |- (ct.west);
+  \draw[arr] (tile.east) -- ++(3mm,0) |- (pb.west);
+  \draw[arr] (ct) -- (wgt);
+  \draw[arr] (wgt) -- (ctx);
+  \draw[arr] (ctx) -- (tok);
+  \draw[arr] (tok) -- (rc);
+  \draw[arr] (pb) -- (im);
+  \draw[arr] (im.east) -| ([xshift=-6mm]rc.north);
+  \draw[arr] (rc) -- (cont);
+\end{tikzpicture}
+\caption{Main blocks of the lossless encoder. Blue: prediction path
+(grayscale and natural colour images); green: palette path (colour images with
+at most 256 colours). The decoder runs the same blocks in the same order.}
+\label{fig:ll-blocks}
+\end{figure}
+
+The test set has the 46 images given with the assignment
+(Table~\ref{tab:ll-testset}). Bits per pixel (bpp) is the total compressed size
+in bits divided by the total number of pixels of a group; for colour images a
+pixel is the three samples together (24 bpp uncompressed).
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lrrl}
+\toprule
+Group & Images & Size (MB) & Description \\
+\midrule
+8-bit grayscale & 7 & 5.3 & PGM, 0.15 to 2.5 Mpixel \\
+16-bit grayscale & 4 & 31.5 & RAW big-endian, up to $4200{\times}2154$ \\
+Colour & 11 + 1 & 11.5 & PPM photos (0.07 to 0.72 Mpixel) + \texttt{arial.ppm} \\
+Palette (Kodak) & 23 & 27.1 & $768{\times}512$ PPM reduced to 256 colours \\
+\bottomrule
+\end{tabular}
+\caption{Test set. \texttt{arial.ppm} (rendered text) has fewer than 256
+colours, so it is reported separately from the 11 natural photos.}
+\label{tab:ll-testset}
+\end{table}
+
+\subsection{Prediction: blended predictor (WGT)}
+\label{sec:ll-wgt}
+
+Each sample is predicted from its causal neighbours W, N, NW and NE (left, above,
+above-left, above-right). Instead of a single fixed rule, as MED in JPEG-LS, the
+codec blends six simple predictors
+$\hat{x}_i \in \{W,\ N,\ NE,\ NW,\ W+N-NW,\ \mathrm{MED}(W,N,NW)\}$,
+each weighted by how well it predicted the neighbouring samples:
+\begin{equation}
+s_i = 1 + |e_i(W)| + |e_i(N)| + |e_i(NW)| + |e_i(NE)|, \qquad
+w_i = \left\lfloor \frac{2^{40}}{s_i^2} \right\rfloor, \qquad
+\hat{x} = \mathrm{round}\!\left(\frac{\sum_i w_i\,\hat{x}_i}{\sum_i w_i}\right),
+\label{eq:wgt}
+\end{equation}
+where $e_i(\cdot)$ is the error predictor $i$ made at that neighbour. The result is
+clipped to the valid range. Near a vertical edge N gets almost all the weight,
+near a horizontal edge W, and on smooth gradients $W+N-NW$; the predictor adapts
+at every pixel and nothing has to be transmitted, since the decoder computes the
+same errors.
+
+All arithmetic is integer (fixed point with $2^{40}$): encoder and decoder must
+produce identical predictions, and floating point results may differ between
+compilers or processors. The weights $2^{40}/s^2$ for $s<4096$ come from a lookup
+table, which removed six divisions per sample and made the codec 13--42\% faster.
+Table~\ref{tab:ll-pred} compares the predictors; WGT was the best on every group.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lrrrr}
+\toprule
+bpp & WGT & GAP (CALIC) & MED & JPEG-LS \\
+\midrule
+8-bit grayscale & \textbf{3.944} & 4.011 & 4.037 & 4.000 \\
+16-bit grayscale & \textbf{7.740} & 7.828 & 8.000 & 7.870 \\
+Colour photos & \textbf{12.624} & 12.859 & 13.111 & 13.596 \\
+\bottomrule
+\end{tabular}
+\caption{Predictors measured with the same adaptive coder (Stage~0, before the
+final context model; colour uses the best transform per image). JPEG-LS is the
+real codec, for reference.}
+\label{tab:ll-pred}
+\end{table}
+
+\subsection{Context modelling}
+\label{sec:ll-ctx}
+
+The residual $r = x - \hat{x}$ is coded with one of 64 adaptive probability
+tables (contexts), chosen from two causal measures:
+\begin{gather}
+a = |W-NW| + |N-NW| + |NE-N|, \qquad
+\varepsilon = |e(W)| + |e(N)| + |e(NW)| + |e(NE)|, \notag\\
+c = 8\,\ell(a) + \ell(\varepsilon),
+\label{eq:ctx}
+\end{gather}
+where $e(\cdot)$ is the final prediction error and $\ell(v) = \min(7, \lfloor \log_2 v \rfloor + 1)$,
+$\ell(0)=0$ maps each measure to eight logarithmic levels. For 16-bit data both
+measures are first shifted right by $\text{depth}-8$. Pixels in flat areas
+(small residuals) and in textured areas (spread residuals) are thus coded with
+different tables, and each table becomes sharper than a single shared one. The
+\emph{activity} $a$ describes the local structure, while the \emph{error}
+$\varepsilon$ says how well WGT is actually doing; a sharp straight edge has
+high activity but low error, so the two measures separate cases that either one
+alone would mix. More contexts give sharper tables but fewer samples for each
+table to learn from (context dilution); Table~\ref{tab:ll-ctx} shows that
+$8\times8$ was the best compromise.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lrrrr}
+\toprule
+bpp & activity (12) & error (12) & $6\times6$ & $8\times8$ \\
+\midrule
+8-bit grayscale & 3.929 & 3.908 & 3.910 & \textbf{3.880} \\
+16-bit grayscale & 7.714 & 7.715 & 7.721 & \textbf{7.711} \\
+Colour photos & 12.576 & 12.600 & 12.606 & \textbf{12.514} \\
+\bottomrule
+\end{tabular}
+\caption{Context configurations (number of levels of each measure), simulated
+with the final adaptive model.}
+\label{tab:ll-ctx}
+\end{table}
+
+For the second and third colour planes, $\varepsilon$ also includes the errors of
+the planes already coded at the same pixel: where the brightness was hard to
+predict, the colour difference usually is too. This reduced the colour photos
+from 12.514 to 12.478 bpp. We also implemented the bias correction of JPEG-LS
+(365 gradient contexts); it saved only 0.2\% on 16-bit images and made 8-bit and
+colour images slightly larger, for 11--18\% more coding time, so it was removed.
+
+\subsection{Residual coding and entropy coder}
+\label{sec:ll-rc}
+
+Residuals range up to $\pm 65535$ for 16-bit images, too many values for an
+adaptive table to learn. Each residual is mapped to $u = 2r$ ($r \ge 0$) or
+$u = -2r-1$ ($r<0$) and split into a \emph{token}, coded with the context's table,
+and raw \emph{extra bits}. Values $u<16$ are their own token; larger values are
+coded by their bit length plus the next bit, and the remaining low bits are sent
+raw (Table~\ref{tab:ll-tokens}). Small residuals, which are the most frequent, are
+thus modelled exactly, while for large residuals only their magnitude is
+modelled: their low bits are almost uniformly distributed, so modelling them
+would not save anything. The same 64 tokens serve 8- and 16-bit images.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{rrlrl}
+\toprule
+$r$ & $u$ & $u$ in binary & token & extra bits \\
+\midrule
+0 & 0 & 0 & 0 & -- \\
+$-3$ & 5 & 101 & 5 & -- \\
+$-9$ & 17 & \textbf{10}001 & 16 & 001 \\
+$+40$ & 80 & \textbf{10}10000 & 20 & 10000 \\
+\bottomrule
+\end{tabular}
+\caption{Examples of the residual mapping. The token codes the bits in bold
+(length and next bit); the extra bits are sent with probability $1/2$ each.}
+\label{tab:ll-tokens}
+\end{table}
+
+Each table starts with all counts at 1; a coded token adds 32 to its count, and
+all counts are halved when the total exceeds $2^{16}$, so the tables learn
+quickly and keep following local changes. Encoder and decoder update the tables
+in the same way, so no table is stored. The tokens are coded with a range coder
+(32-bit range, carry handling as in LZMA, one division per symbol). Unlike
+Golomb--Rice or Huffman codes, which spend at least one bit per symbol, it spends
+$\log_2(1/p)$ bits, e.g.\ 0.07 bits for a token with probability 0.95, which
+matters in flat areas. We chose it over rANS because with adaptive tables rANS
+also needs a division per symbol and has to encode in reverse order, which
+requires buffering a whole tile. Measured on 8 million synthetic residuals, the
+coder's output is only 0.005\% above the ideal cost of its tables.
+
+\subsection{Colour images}
+\label{sec:ll-colour}
+
+The three colour components of natural images are strongly correlated, so
+coding them independently pays for the same brightness changes three times.
+The encoder can apply one of two reversible integer transforms before
+prediction, which move most of the information into one plane:
+\begin{align}
+\text{RCT:}\quad & Y = \lfloor (R+2G+B)/4 \rfloor,\quad U = R-G,\quad V = B-G, \\
+\text{YCoCg-R:}\quad & Co = R-B,\quad t = B + \lfloor Co/2 \rfloor,\quad Cg = G-t,\quad Y = t + \lfloor Cg/2 \rfloor.
+\end{align}
+No transform is best for every image (best per image: RCT 5, none 4, YCoCg-R 2),
+so the encoder chooses one per image and stores it in two header bits. The fast
+choice (default) estimates the cost of each option from MED residuals on one
+row pair in eight; it chose the same transform as coding with all three on every
+test image, at a fraction of the cost (Table~\ref{tab:ll-colour}). Choosing per
+tile instead of per image gained only 0.05\% in Stage~0. The brightness plane is
+always coded first, so its errors can be used in the contexts of the other two.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lrr}
+\toprule
+Transform (11 photos) & bpp & encode time \\
+\midrule
+none, for all images & 13.041 & 1.00 \\
+RCT, for all images & 12.917 & 1.02 \\
+YCoCg-R, for all images & 12.918 & 1.02 \\
+fast estimate per image (default) & \textbf{12.497} & 1.09 \\
+exact (code with all three, keep the smallest) & \textbf{12.497} & 2.75 \\
+\bottomrule
+\end{tabular}
+\caption{Colour transform choice (tile 512). Encode time is relative to
+\emph{none}.}
+\label{tab:ll-colour}
+\end{table}
+
+\subsection{Palette mode}
+\label{sec:ll-palette}
+
+The Kodak images and \texttt{arial.ppm} have at most 256 colours, and neighbouring
+pixels often jump between unrelated colours (dithering). Prediction fails on
+them: through the prediction path the Kodak images cost 10.79 bpp. For every
+colour image with at most 256 colours, the encoder therefore stores the list of
+colours once in the header and codes, for each pixel, its index in that list.
+Index values have no numeric meaning, so the indices are not predicted; each
+index is coded with an adaptive table selected by the index of the pixel to its
+left (one table per colour), which learns patterns such as ``after colour 3 comes
+colour 7''. Table~\ref{tab:ll-palette} shows that larger contexts were worse,
+since $K^2$ or $K^3$ tables cannot learn from one image, and that predicting
+indices of a palette sorted by brightness also failed.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lr}
+\toprule
+Method (Kodak, 23 images) & bpp \\
+\midrule
+prediction path (WGT, best colour transform) & 10.787 \\
+index, context = left index ($K$ tables) & \textbf{3.650} \\
+index, context = left and above ($K^2$ tables) & 3.852 \\
+index, context = left, above, above-right ($K^3$ tables) & 4.725 \\
+palette sorted by brightness, index predicted & 4.68 \\
+\bottomrule
+\end{tabular}
+\caption{Palette images. The first row is the C codec without palette mode;
+the others are Stage~0 estimates on whole images (the C codec with tiles: 3.662).}
+\label{tab:ll-palette}
+\end{table}
+
+\subsection{Tiles, parallelism and file format}
+\label{sec:ll-tiles}
+
+The image is split into square tiles coded independently, each with its own
+models and range coder stream, so tiles can be encoded and decoded in parallel
+(OpenMP) and each thread only needs buffers for one tile. The cost is that every
+tile starts with empty models and cannot use pixels across its border
+(Table~\ref{tab:ll-tiles}). We chose 512: it costs only 0.3\% on 8-bit images
+compared with a single tile, while larger images still give several tiles to
+process in parallel.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lrrrrrr}
+\toprule
+Tile size & 64 & 128 & 256 & \textbf{512} & 1024 & whole image \\
+\midrule
+8-bit grayscale (bpp) & 4.266 & 4.028 & 3.931 & \textbf{3.893} & 3.884 & 3.881 \\
+16-bit grayscale (bpp) & 7.811 & 7.739 & 7.712 & \textbf{7.703} & 7.701 & 7.712 \\
+\bottomrule
+\end{tabular}
+\caption{Effect of the tile size.}
+\label{tab:ll-tiles}
+\end{table}
+
+The compressed file starts with a fixed header (image type, colour transform,
+format, size, maxval, byte order), the original PNM header and any bytes after
+the pixel data stored as raw bytes, the palette if any, and a table with the
+size of every tile, which lets each thread find its tile directly. A tile whose
+coding would not make it smaller is stored raw, so the output never grows by
+more than one byte per tile plus the header. The header also holds the CRC-32 of
+the original file: the decoder checks it and deletes the output on a mismatch,
+and it rejects unknown flags, out-of-range values and inconsistent sizes. All 46
+images and a set of edge cases (sizes down to $1\times1$, maxval 1 and 4095, both
+16-bit byte orders, header comments, trailing bytes, 1 to 257 colours) are
+rebuilt byte for byte, and 168 truncated or corrupted files are all rejected
+without output, also under address and undefined-behaviour sanitizers.
+
+\subsection{Results}
+\label{sec:ll-results}
+
+All codecs were run as separate programs on the same files, on a Lenovo
+ThinkPad T490 (Intel Core i7-8565U, 4 cores / 8 threads, Ubuntu 24.04) with the
+distribution packages: CharLS 2.4.2 for JPEG-LS, libjxl 0.7.0 (\texttt{cjxl -d 0},
+efforts 3 and 7, 7 being the default), ImageMagick 6.9.12 for PNG, xz 5.4.5 and
+zstd 1.5.5. Times include process start-up and file I/O and are the best of three
+runs; every decoded image was checked to be identical to the original.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lrrrrrrr}
+\toprule
+bpp & Ours & JPEG-LS & JXL e3 & JXL e7 & PNG & xz -9 & zstd -19 \\
+\midrule
+8-bit grayscale & 3.893 & 4.001 & 3.897 & \textbf{3.837} & 4.380 & 4.844 & 5.398 \\
+16-bit grayscale & \textbf{7.703} & 7.870 & 7.844 & 7.832 & 9.576 & 8.409 & 8.969 \\
+Colour photos & \textbf{12.497} & 13.596 & 13.250 & 12.649 & 14.728 & 17.136 & 18.969 \\
+\texttt{arial.ppm} & \textbf{5.122} & 17.180 & 6.108 & 5.835 & 5.692 & 6.139 & 6.341 \\
+Palette (Kodak) & \textbf{3.662} & 12.848 & 4.949 & 4.303 & 4.632 & 4.748 & 4.918 \\
+\midrule
+Ratio, all 46 images & \textbf{2.738} & 1.917 & 2.544 & 2.639 & 2.242 & 2.296 & 2.136 \\
+\bottomrule
+\end{tabular}
+\caption{Compression (bpp, lower is better; ratio = original bytes / compressed
+bytes, higher is better).}
+\label{tab:ll-bpp}
+\end{table}
+
+Our codec gives the best overall ratio (Table~\ref{tab:ll-bpp}): 30\% fewer bits
+than JPEG-LS and 3.6\% fewer than JPEG-XL at its default effort. It is the best
+on 16-bit images ($-1.6\%$ vs.\ JPEG-XL e7, $-2.1\%$ vs.\ JPEG-LS), colour photos
+($-1.2\%$ and $-8.1\%$) and palette images ($-15\%$ vs.\ JPEG-XL e7 on Kodak, the
+largest gain, from palette mode). On 8-bit grayscale it is 1.5\% behind JPEG-XL
+e7, but better than JPEG-LS and JPEG-XL e3.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lrrrrrr}
+\toprule
+ & \multicolumn{2}{c}{1 thread (MB/s)} & \multicolumn{2}{c}{all threads (MB/s)} & \multicolumn{2}{c}{peak memory (MB)} \\
+Codec & encode & decode & encode & decode & encode & decode \\
+\midrule
+Ours & 20.1 & 19.2 & 31.3 & 27.4 & 43 & 35 \\
+JPEG-LS & 38.4 & 46.9 & 34.9 & 42.2 & 46 & 29 \\
+JPEG-XL e3 & 13.6 & 24.5 & 21.2 & 53.1 & 184 & 61 \\
+JPEG-XL e7 & 1.6 & 16.6 & 1.9 & 40.6 & 191 & 61 \\
+PNG & 8.7 & 68.9 & 7.8 & 62.3 & 149 & 57 \\
+xz -9 & 2.1 & 51.3 & 2.1 & 46.5 & 244 & 45 \\
+zstd -19 & 2.5 & 292.4 & 2.6 & 293.3 & 110 & 12 \\
+\bottomrule
+\end{tabular}
+\caption{Speed over all 46 images (original bytes / total time) and peak memory
+of one process on the largest file (16-bit, $4200\times2154$, 18 MB), all threads.}
+\label{tab:ll-speed}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.5\textwidth, height=5.2cm, xmode=log,
+    xlabel={encode speed (MB/s, all threads)}, ylabel={compression ratio},
+    xmin=1, xmax=150, xtick={1,3,10,30,100}, xticklabels={1,3,10,30,100}, ymin=1.8, ymax=2.85, font=\small,
+    nodes near coords, point meta=explicit symbolic,
+    every node near coord/.append style={font=\scriptsize, anchor=west}]
+\addplot[only marks, mark=*, blue] coordinates {
+  (31.3,2.738)[Ours] (34.9,1.917)[JPEG-LS] (21.2,2.544)[JXL e3] (1.9,2.639)[JXL e7]
+  (7.8,2.242)[PNG] (2.1,2.296)[xz] (2.6,2.136)[zstd]};
+\end{axis}
+\end{tikzpicture}\hfill
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.5\textwidth, height=5.2cm, xmode=log,
+    xlabel={decode speed (MB/s, all threads)},
+    xmin=10, xmax=1000, xtick={10,30,100,300,1000}, xticklabels={10,30,100,300,1000}, ymin=1.8, ymax=2.85, font=\small,
+    nodes near coords, point meta=explicit symbolic,
+    every node near coord/.append style={font=\scriptsize, anchor=west}]
+\addplot[only marks, mark=*, blue] coordinates {
+  (27.4,2.738)[Ours] (42.2,1.917)[JPEG-LS] (53.1,2.544)[JXL e3] (40.6,2.639)[JXL e7]
+  (62.3,2.242)[PNG] (46.5,2.296)[xz] (293.3,2.136)[zstd]};
+\end{axis}
+\end{tikzpicture}
+\caption{Compression ratio against speed, all 46 images (up and right is better).}
+\label{fig:ll-tradeoff}
+\end{figure}
+
+Speed and memory are in Table~\ref{tab:ll-speed} and Figure~\ref{fig:ll-tradeoff}.
+Our encoder is about 16 times faster than JPEG-XL at default effort, which
+compresses less, and 1.5 times faster than JPEG-XL e3, which also compresses less. JPEG-LS is
+the fastest image codec: on one thread it is about twice as fast as ours, since
+MED costs a few comparisons per sample while WGT needs six predictions, weights
+and a division. Threads reduce the gap in encoding (31.3 vs.\ 34.9 MB/s), but the
+gain is limited because most test images are $512\times512$ or smaller, i.e.\ a
+single tile; on the large 16-bit images encoding is 2.8 times faster with all
+threads (20.0 to 55.8 MB/s). With all threads, decoding is slower than every other codec, as the
+decoder repeats the full prediction and modelling. Memory is as low as JPEG-LS, and the encoder needs about
+four times less memory than JPEG-XL.
+
+\subsection{Discussion}
+\label{sec:ll-discussion}
+
+The codec reaches the best compression of all tested codecs, with low memory,
+by combining a locally adaptive predictor, a small context model whose tables
+learn the actual residual distributions, a range coder that spends fractions of
+a bit on easy samples, a colour transform chosen per image and a separate
+palette mode. Its main weakness is speed on a single thread, where it is about
+twice as slow as JPEG-LS. The most promising improvements are a better initial
+state for the models of each tile, which would make smaller tiles (and more
+parallelism) cheaper, and more or better-chosen sub-predictors in WGT to close
+the remaining 1.5\% gap to JPEG-XL on 8-bit grayscale. Palette mode is used for
+every image with at most 256 colours without comparing its cost with prediction;
+this was the best choice on all such test images, but a smooth image with few
+colours could be coded better by prediction.
+
+\section{Part 3}
+\label{sec:part3}
+
+\tbd
+
+\end{document}
