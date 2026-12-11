@@ -14,7 +14,7 @@
 
 \title{Informação e Codificação - Miniprojeto 2}
 \author{André Silva \and Dinis Oliveira \and Rafael Ferreira}
-\date{December2026}
+\date{December 2026}
 
 
 \begin{document}
@@ -32,7 +32,186 @@
 \section{Image Tools}
 \label{sec:part1}
 
-\tbd
+Part~1 consists of four Python tools (Table~\ref{tab:tools}) to read, analyse,
+quantize and compare images. They are illustrated here on three examples:
+\texttt{lena.pgm} ($512\times512$, 8-bit grayscale), \texttt{peppers.ppm}
+($512\times512$, colour) and a $1124\times1124$ 16-bit RAW image (\texttt{jkt}).
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lp{10cm}}
+\toprule
+Tool & Function \\
+\midrule
+\texttt{imgio} & Reads and writes binary PGM (P5), PPM (P6) and headerless RAW images, 8 or
+16 bits per sample, both byte orders for 16-bit RAW, \texttt{.gz} files and header
+comments. Shared by the other tools. \\
+\texttt{img\_hist} & Histograms and first-order entropy of the pixel values and of
+the horizontal and vertical differences, per channel; optionally only a range of
+bits of each sample. \\
+\texttt{img\_quant} & Uniform scalar quantization to $k$ bits per sample (one $k$ or
+one per channel), with two reconstruction rules. \\
+\texttt{img\_cmp} & Maximum absolute error, MSE and PSNR between an image and its
+original, per channel and global. \\
+\bottomrule
+\end{tabular}
+\caption{Part~1 tools.}
+\label{tab:tools}
+\end{table}
+
+A RAW file has no header, so its size, depth and byte order are given on the
+command line or taken from the file name when it follows the pattern of the test
+images (e.g.\ \texttt{u16be-1x1124x1124}). The \emph{real} depth of a PGM/PPM
+image is taken from its maxval, so an image with maxval 4095 is treated as
+12-bit even though it is stored with 16 bits per sample.
+
+\subsection{Histograms and entropy}
+\label{sec:hist}
+
+For each channel, \texttt{img\_hist} computes the histogram of the pixel values
+and of the differences to the left neighbour ($x_{r,c}-x_{r,c-1}$) and to the
+upper neighbour ($x_{r,c}-x_{r-1,c}$), and the first-order entropy
+$H = -\sum_i p_i \log_2 p_i$ of each, and saves the histograms as images
+(Figure~\ref{fig:hist}).
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.49\textwidth]{figs/lena_pix.png}\hfill
+\includegraphics[width=0.49\textwidth]{figs/lena_hdiff.png}
+\caption{Output of \texttt{img\_hist} for \texttt{lena.pgm}: histogram of the
+pixel values (left) and of the horizontal differences (right).}
+\label{fig:hist}
+\end{figure}
+
+The values of lena are spread over almost the whole range (7.44 bits), while
+the differences are concentrated around zero (5.05 and 4.66 bits). The same
+holds for every channel of peppers and for the 16-bit image
+(Table~\ref{tab:entropy}): neighbouring pixels are similar, so coding a
+prediction error instead of the value saves about 2 bits per sample on 8-bit
+images. This is the basis of the lossless codec of Section~\ref{sec:lossless},
+which reaches 4.14 bpp on lena by using a better prediction and adaptive
+contexts.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llrrr}
+\toprule
+Image & Channel & $H$(values) & $H$(horizontal diff.) & $H$(vertical diff.) \\
+\midrule
+lena & gray & 7.445 & 5.049 & 4.663 \\
+peppers & R & 7.339 & 5.420 & 5.398 \\
+ & G & 7.496 & 5.311 & 5.220 \\
+ & B & 7.058 & 5.266 & 5.147 \\
+jkt (16-bit) & gray & 5.985 & 5.496 & 5.481 \\
+\bottomrule
+\end{tabular}
+\caption{First-order entropies (bits per sample) computed by \texttt{img\_hist}.}
+\label{tab:entropy}
+\end{table}
+
+With \texttt{--bits lo-hi} the tool uses only bits \texttt{lo} to \texttt{hi} of
+each sample. On lena, the four low bits have an entropy of 4.00 bits, and 4.58
+bits for their horizontal differences, i.e.\ they behave as noise and are not
+predictable at all. The four high bits have 3.49 bits, but only 1.53 bits for
+their differences. Most of the redundancy of an image is therefore in its high
+bits; the low bits are close to random.
+
+\subsection{Uniform quantization}
+\label{sec:quant}
+
+\texttt{img\_quant} reduces each sample from its real depth $B$ to $k$ bits by
+discarding the $s=B-k$ low bits, $q = \lfloor x/2^s \rfloor$, which is a uniform
+quantizer with step $\Delta = 2^s$. The output is the reconstructed image at the
+original depth, so it can be compared with the original, using either the middle
+of the step, $y = q\Delta + \Delta/2$ (default), or its lower end, $y = q\Delta$.
+For colour images $k$ may differ per channel, e.g.\ \texttt{-k 5,6,5} for the
+RGB565 format. The indices $q$ themselves can also be written
+(\texttt{--raw-levels}).
+
+\begin{figure}[ht]
+\centering
+\begin{minipage}{0.30\textwidth}\centering
+\includegraphics[width=\textwidth]{figs/lena_k8.png}\\[2pt]\small $k=8$ (original)
+\end{minipage}\hfill
+\begin{minipage}{0.30\textwidth}\centering
+\includegraphics[width=\textwidth]{figs/lena_k4.png}\\[2pt]\small $k=4$, 34.7 dB
+\end{minipage}\hfill
+\begin{minipage}{0.30\textwidth}\centering
+\includegraphics[width=\textwidth]{figs/lena_k2.png}\\[2pt]\small $k=2$, 22.9 dB
+\end{minipage}
+\caption{\texttt{lena.pgm} quantized to $k$ bits per sample (middle
+reconstruction).}
+\label{fig:quant-img}
+\end{figure}
+
+Figure~\ref{fig:quant-img} shows the effect on lena. With 4 bits (16 levels) the
+image is still close to the original, apart from false contours in smooth areas
+such as the shoulder and the background; with 2 bits (4 levels) the image is
+reduced to a few flat regions.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.62\textwidth, height=5cm, font=\small,
+    xlabel={bits kept $k$}, ylabel={PSNR (dB)},
+    xmin=0.5, xmax=7.5, xtick={1,...,7}, ymin=5, ymax=55,
+    legend pos=north west, legend style={font=\scriptsize}, grid=major]
+\addplot[blue, mark=*] coordinates {
+  (1,16.84) (2,22.89) (3,28.90) (4,34.68) (5,40.73) (6,46.37) (7,51.14)};
+\addplot[red, mark=square*] coordinates {
+  (1,11.35) (2,16.85) (3,23.02) (4,29.19) (5,35.72) (6,42.69) (7,51.14)};
+\legend{middle of the step, lower end of the step}
+\end{axis}
+\end{tikzpicture}
+\caption{PSNR of \texttt{lena.pgm} quantized to $k$ bits ($k=8$ is lossless).}
+\label{fig:quant-psnr}
+\end{figure}
+
+The PSNR (Figure~\ref{fig:quant-psnr}) grows by about 6 dB per bit kept: each
+extra bit halves $\Delta$ and divides the MSE by four
+($10\log_{10}4 \approx 6.02$ dB). Reconstructing at the middle of the step is
+about 5--6 dB better than at its lower end. With the middle point the error is
+spread over $[-\Delta/2, \Delta/2)$, giving an MSE close to $\Delta^2/12$
+(21.3 for $k=4$; measured 22.1), while with the lower end it lies in
+$[0, \Delta-1]$, with an MSE close to $\Delta^2/3$ (measured 78.3). At $k=7$
+($\Delta=2$) both rules give the same error. On peppers, RGB565 (16 bits per
+pixel) reaches 41.6 dB, against 40.4 dB with 5 bits in every channel: the extra
+bit divides the MSE of one channel by four, and RGB565 gives it to green because
+the eye is most sensitive to green.
+
+\subsection{Comparing images}
+\label{sec:cmp}
+
+\texttt{img\_cmp} checks that both images have the same size, depth and maxval,
+and reports, per channel,
+\begin{equation}
+e_{\max} = \max_i |x_i - y_i|, \qquad
+\mathrm{MSE} = \frac{1}{N}\sum_{i=1}^{N} (x_i - y_i)^2, \qquad
+\mathrm{PSNR} = 10 \log_{10} \frac{(2^b-1)^2}{\mathrm{MSE}}\ \text{dB},
+\end{equation}
+where $b$ is the number of bits per stored sample (8 or 16); for the test images
+$2^b-1$ is also their maxval. For colour images a global row is added, computed
+with a single MSE over all the samples rather than by averaging the channel
+PSNRs. Identical images give $e_{\max}=0$ and an infinite PSNR, which is how the
+lossless codec of Section~\ref{sec:lossless} was also checked.
+Table~\ref{tab:cmp} shows its output for lena quantized to 4 bits: the maximum
+errors match the expected values, $\Delta/2 = 8$ and $\Delta-1 = 15$.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lrrr}
+\toprule
+Reconstruction & $e_{\max}$ & MSE & PSNR (dB) \\
+\midrule
+middle of the step & 8 & 22.13 & 34.68 \\
+lower end of the step & 15 & 78.32 & 29.19 \\
+\bottomrule
+\end{tabular}
+\caption{\texttt{img\_cmp} on \texttt{lena.pgm} quantized to $k=4$ bits
+($\Delta=16$).}
+\label{tab:cmp}
+\end{table}
 
 \section{Lossless Image Codec}
 \label{sec:lossless}
