@@ -616,10 +616,351 @@ which repeats the full prediction and modelling, is the slowest of all codecs
 with all threads. Memory is as low as JPEG-LS, and about four times lower than
 JPEG-XL when encoding.
 
-\section{Part 3}
-\label{sec:part3}
+\section{Lossy Image Codec}
+\label{sec:lossy}
 
-\tbd
+\subsection{Requirements, design approach and test set}
+\label{sec:ly-overview}
+
+The lossy codec (\texttt{img\_lossy\_enc} / \texttt{img\_lossy\_dec}) reads and
+writes the same formats as the lossless one and is evaluated by rate (bits per
+pixel) against PSNR, together with speed and memory. It applies the strategy of
+our audio codec from the first project: a transform, one global quantization step
+weighted per subband, one-pass context-adaptive coding of the quantized
+coefficients, and rate control by a search on the step
+(Figure~\ref{fig:ly-blocks}). JPEG~2000's bit-plane coder (EBCOT) was not used:
+its main advantage is an embedded, progressive stream, which is not required,
+while a one-pass context coder reaches the same PSNR with far less code and time.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+    font=\small,
+    blk/.style={draw, rounded corners=2pt, minimum height=7mm, align=center, inner sep=3pt},
+    tr/.style={blk, fill=blue!8},
+    ent/.style={blk, fill=teal!10},
+    arr/.style={-{Stealth[length=2mm]}},
+    node distance=4mm and 5mm]
+  \node[blk] (rd) {Reader\\level shift};
+  \node[tr, right=of rd] (klt) {Colour\\(KLT)};
+  \node[tr, right=of klt] (dwt) {Wavelet\\CDF 9/7};
+  \node[tr, right=of dwt] (q) {Quantizer\\$\Delta_b$, dead zone};
+  \node[tr, right=of q] (th) {Offsets\\$\theta_b$};
+  \node[blk, above=of q] (rc) {Rate control: search $\Delta$};
+  \node[ent, below=6mm of th] (cc) {Coefficient\\coder};
+  \node[ent, left=of cc] (bac) {Binary\\range coder};
+  \node[blk, left=of bac] (cont) {Container\\(header, CRC)};
+  \draw[arr] (rd) -- (klt);
+  \draw[arr] (klt) -- (dwt);
+  \draw[arr] (dwt) -- (q);
+  \draw[arr] (q) -- (th);
+  \draw[arr] (rc) -- (q);
+  \draw[arr, dashed] (th.north) |- (rc.east);
+  \draw[arr] (th) -- (cc);
+  \draw[arr] (cc) -- (bac);
+  \draw[arr] (bac) -- (cont);
+\end{tikzpicture}
+\caption{Main blocks of the lossy encoder. Blue: transform and quantization
+(the only lossy step is the quantizer); green: entropy coding. The dashed arrow
+is the rate-control loop (the PSNR of a trial step). The decoder runs the blocks
+in reverse, without rate control.}
+\label{fig:ly-blocks}
+\end{figure}
+
+The user chooses a quality $q \in [1,100]$, mapped linearly to a target PSNR
+between $P_{\min} = 28 + 20\log_{10}(\text{peak}/255)$ and
+$P_{\max} = 10\log_{10}(12\,\text{peak}^2) - 9$ (28.0--49.9~dB for 8-bit images,
+76.2--98.1~dB for 16-bit), or gives the target PSNR directly. $P_{\max}$ is 9~dB
+below the PSNR of rounding alone (MSE $=1/12$), and $q=1$ gives about
+0.1--0.2~bpp on 8-bit images. PSNR is computed as by \texttt{img\_cmp}
+(Section~\ref{sec:part1}): peak $2^{\text{bpp}}-1$ and one MSE over all samples,
+so colour images are measured in RGB.
+
+The test set is the one of Table~\ref{tab:ll-testset}, in four groups: 8-bit
+grayscale (7), colour photos (11), palette (23 Kodak images plus
+\texttt{arial.ppm}) and 16-bit grayscale (4). Design choices are compared by
+BD-rate (Bj{\o}ntegaard): the mean difference in bits at equal PSNR between two
+rate--distortion curves (cubic fit of log rate against PSNR over 28--48~dB,
+76--96~dB for 16-bit), averaged over the images of a group; negative means fewer
+bits.
+
+\subsection{Colour transform: per-image KLT}
+\label{sec:ly-colour}
+
+Samples are first shifted to be centred on zero (minus $2^{\text{bpp}-1}$). For
+colour images the encoder then computes the $3\times3$ covariance of R, G and B
+over the whole image; its eigenvectors, sorted by decreasing eigenvalue, are the
+rows of an orthonormal matrix $M$, and the three planes become
+$(C_0,C_1,C_2)^T = M\,(R,G,B)^T$, inverted by $M^T$. On \texttt{lena.ppm} the
+channel variances change from 2406, 2796 and 1160 to 5740, 565 and 57: the total
+is unchanged, but 90\% of it is now in $C_0$, and with the same step most values
+of $C_2$ quantize to zero. The matrix (36 bytes) is stored in the file.
+
+A per-image matrix fits each picture (its first row is
+$0.61R + 0.69G + 0.40B$ for \texttt{lena} and $0.22R + 0.86G + 0.47B$ for
+\texttt{peppers}) better than the fixed YCbCr transform of JPEG (ICT), and being
+orthonormal, an error in the coefficients is the same error in RGB, where PSNR is
+measured; the ICT needs weights for that (3.00, 3.26, 2.48). The KLT replaced the
+ICT, our first choice, after the experiment of Table~\ref{tab:ly-colour}.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lrr}
+\toprule
+BD-rate against KLT (\%) & Colour photos & Palette \\
+\midrule
+per-image KLT (default) & \textbf{0.0} & \textbf{0.0} \\
+ICT (JPEG 2000 YCbCr, weighted) & +6.4 & +3.1 \\
+none (RGB) & +21.0 & +63.4 \\
+\bottomrule
+\end{tabular}
+\caption{Colour transform.}
+\label{tab:ly-colour}
+\end{table}
+
+\subsection{Wavelet transform}
+\label{sec:ly-dwt}
+
+Each plane is transformed with the CDF 9/7 wavelet by lifting: the samples are
+split into even ($s$) and odd ($d$) positions, and four steps alternately correct
+each set from its two neighbours in the other,
+\begin{equation}
+d_i \mathrel{+}= \alpha\,(s_i + s_{i+1}), \quad
+s_i \mathrel{+}= \beta\,(d_{i-1} + d_i), \quad
+d_i \mathrel{+}= \gamma\,(s_i + s_{i+1}), \quad
+s_i \mathrel{+}= \delta\,(d_{i-1} + d_i),
+\label{eq:lifting}
+\end{equation}
+with $\alpha=-1.586$, $\beta=-0.053$, $\gamma=0.883$, $\delta=0.444$, followed by
+scaling ($s \times \sqrt2/K$, $d\times K/\sqrt2$, $K=1.230$). The odd samples
+become the error of a prediction from both neighbours (detail, high pass) and the
+even ones a smoothed half-size signal (low pass); the inverse undoes the steps in
+reverse order. Edges use symmetric extension, so any size works. Rows and then
+columns are transformed, giving the LL, HL, LH and HH subbands, and the transform
+is repeated on LL, halving its longer side until it is at most 32 (at most six
+levels; four for $512\times512$). On \texttt{lena.pgm} the final $32\times32$ LL
+band (0.4\% of the coefficients) holds 77\% of the energy, and 73\% of all
+coefficients are below 4 in magnitude, against 6\% of the pixel values.
+
+9/7 predicts smooth curves almost exactly, where the shorter LeGall 5/3 only
+predicts straight lines, and it needed 4.5\% fewer bits
+(Table~\ref{tab:ly-dwt}). The level rule is within 0.1\% of the best fixed number
+of levels (fixed 3: $+1.0\%$; 4: $-0.07\%$; 5: $-0.03\%$; 6: $+0.15\%$; 7:
+$+0.24\%$), without any search per image.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lrrrrr}
+\toprule
+BD-rate (\%) & 8-bit gray & Colour & Palette & 16-bit gray & Mean \\
+\midrule
+LeGall 5/3 against CDF 9/7 & +6.8 & +5.2 & +4.4 & +1.5 & +4.5 \\
+\bottomrule
+\end{tabular}
+\caption{Wavelet filter.}
+\label{tab:ly-dwt}
+\end{table}
+
+\subsection{Quantization and reconstruction}
+\label{sec:ly-quant}
+
+All coefficients share one global step $\Delta$, adjusted per subband $b$ and
+component $c$; the encoder applies a dead zone and the decoder a reconstruction
+offset $\theta_b$:
+\begin{equation}
+\Delta_b = \frac{\Delta}{\sqrt{G_b\,w_c}}, \qquad
+q = \mathrm{sgn}(c)\left\lfloor \frac{|c|}{\Delta_b} + R \right\rfloor, \qquad
+\hat c = \mathrm{sgn}(q)\,(|q| + \theta_b)\,\Delta_b \quad (\hat c = 0 \text{ if } q = 0).
+\label{eq:quant}
+\end{equation}
+$G_b$ is the energy that a unit error in subband $b$ causes in the image (between
+0.94 and 1.16 for 9/7, which is nearly orthonormal) and $w_c$ the colour weight
+(1 with the KLT). Every unit of quantization error then costs the same image MSE
+in every band, so no band spends bits that buy less PSNR than in another.
+
+With $R=0.30$ instead of rounding ($R=0.5$) the zero bin grows from
+$\pm0.5\Delta_b$ to $\pm0.7\Delta_b$: small coefficients, whose non-zero value
+would cost a flag, a sign and a magnitude and make their neighbours' contexts
+busier, become zeros, which cost almost nothing. As a consequence, the values of
+each bin are concentrated near its lower end, so instead of $|q|\Delta_b$ the
+decoder rebuilds at their mean: the encoder sends, for each band with a non-zero
+value, $\theta_b = \mathrm{mean}(|c|/\Delta_b - |q|)$ over its non-zero values,
+in 8 bits. At a fixed step this gives 0.03 to 0.07~dB over $\theta=0$ for the
+same bits. Table~\ref{tab:ly-R} shows the choice of $R$.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lrrrrrrr}
+\toprule
+$R$ & 0.15 & 0.20 & 0.25 & \textbf{0.30} & 0.35 & 0.45 & 0.50 \\
+\midrule
+BD-rate against $R=0.40$ (\%) & +0.55 & +0.18 & $-0.09$ & $\mathbf{-0.25}$ & $-0.24$ & +0.52 & +1.42 \\
+\bottomrule
+\end{tabular}
+\caption{Dead-zone rounding offset (mean of the four groups).}
+\label{tab:ly-R}
+\end{table}
+
+\subsection{Coefficient coding}
+\label{sec:ly-coding}
+
+The quantized values are coded component by component ($C_0$ first), and within
+each from the LL band to the finest bands, so that for every coefficient its
+\emph{parent} (the coefficient at the same position in the next coarser band)
+and, for $C_1$ and $C_2$, the $C_0$ coefficient at the same position are already
+known to the decoder. LL values are large and smooth, so each is predicted from
+its decoded neighbours with MED (Section~\ref{sec:ll-wgt}) and the residual is
+coded. Detail bands are cut into $8\times8$ blocks, each with an ``all zero?''
+flag, so a block of 64 zeros, common in the fine bands, costs one decision.
+
+Each value $v$ is turned into binary decisions: $v=0$?, its sign,
+$|v|>1$?, \dots, $|v|>14$? (unary, stopping at the first ``no''), and an
+Exp-Golomb code of $|v|-15$ for larger values. Each decision is coded with an
+adaptive probability chosen by a context computed from decoded values, so
+nothing is sent to describe it:
+\begin{itemize}
+\item the neighbours in the same band,
+  $m = 2|L| + 2|U| + |UL| + |UR| + |L_2| + |U_2|$ (magnitudes capped at 15),
+  in 8 classes;
+\item the parent magnitude (0, 1, 2+), plus whether the $C_0$ coefficient is
+  non-zero for $C_1$ and $C_2$;
+\item for the sign, the signs of the left and upper neighbours and the band
+  orientation;
+\item separate model sets for $C_0$ and colour, and for LL, level 1, level 2
+  and coarser levels.
+\end{itemize}
+Non-zero values cluster along edges, so in flat areas the probability of a zero
+approaches 1. The decisions are coded with the binary range coder of our audio
+codec, with 15-bit probabilities (a near-certain decision costs about 0.001
+bits instead of 0.02 with 11 bits). After each decision its probability moves
+towards the value seen by $1/2^s$ of the distance, where $s$ grows from 1 to 6
+with the number of decisions seen, so a new context learns fast and a mature one
+is stable. The whole image is one stream, so the models carry over from band to
+band; the $\theta_b$ codes are sent in it after each band.
+Table~\ref{tab:ly-ctx} shows what each part of the modelling saves.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lr}
+\toprule
+Variant & BD-rate (\%) \\
+\midrule
+no contexts & +14.1 \\
+neighbours only & +2.3 \\
+neighbours + parent & +1.2 \\
+neighbours + parent + luma (no zero blocks) & +0.7 \\
+all but parent & +0.9 \\
+sign as a plain bit (no sign contexts) & +1.8 \\
+fixed adaptation speed ($s=5$) & +0.9 \\
+all (default) & \textbf{0.0} \\
+\bottomrule
+\end{tabular}
+\caption{Coefficient modelling, against the final coder (mean of the four
+groups).}
+\label{tab:ly-ctx}
+\end{table}
+
+\subsection{Rate control and file format}
+\label{sec:ly-ratectl}
+
+The encoder searches for the largest $\Delta$ whose decoded image still reaches
+the target PSNR, since a larger step gives more zeros and fewer bits. Each trial
+quantizes the coefficients and estimates the PSNR directly from the quantization
+errors (zeroed values, and non-zero values with their $\theta_b$), weighted by
+$G_b$, without an inverse transform. As PSNR falls about 20~dB per decade of
+step, a secant search on $\log\Delta$ finds the step in 7--23 trials. The
+estimate is then checked by a real decode, and the search is repeated for the
+target corrected by the measured difference (at most five decodes, 2--3 on
+average). Over 230 runs the result was never below the target, on average
+0.006~dB above it and at most 0.03~dB.
+
+The file has a 32-byte header (magic, version, format, bit depth, byte order,
+channels, colour transform, filter, levels, size, maxval, the step as a 32-bit
+float, and a CRC-32), the KLT matrix for colour images, and the range coder
+stream. The encoder quantizes with the same 32-bit step it stores, so the decoder
+rebuilds exactly the image whose PSNR was measured, and the CRC is computed on
+that decoded image: the decoder compares it with its own result and writes
+nothing on a mismatch. Without it, about 4\% of random bit flips (mostly in the
+step or a $\theta_b$) decoded silently to a different image. Colour transform,
+wavelet, quantization and the step search run in parallel with OpenMP (at most 4
+threads by default); entropy coding is serial, and all sums are made in a fixed
+order, so the output is identical for any number of threads.
+
+\subsection{Results}
+\label{sec:ly-results}
+
+Our codec was compared with JPEG (libjpeg-turbo 2.1.5, \texttt{cjpeg -optimize},
+default 4:2:0 and 4:4:4 chroma), JPEG~2000 (OpenJPEG 2.5.4,
+\texttt{opj\_compress -I}, the 9/7 wavelet, 13 rates) and JPEG~XL (libjxl 0.11.1,
+\texttt{cjxl -d}, effort 7), all decoded back and measured with the same PSNR.
+Timings were taken on an Intel Core Ultra 7 255H, single-threaded unless stated,
+at about 38~dB (86~dB for 16-bit).
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lrrrr}
+\toprule
+BD-rate against JPEG 2000 (\%) & 8-bit gray & Colour & Palette & 16-bit gray \\
+\midrule
+Ours & $\mathbf{-7.5}$ & $\mathbf{-14.2}$ & $\mathbf{-9.9}$ & $\mathbf{-8.2}$ \\
+JPEG 2000 & 0.0 & 0.0 & 0.0 & 0.0 \\
+JPEG XL & +0.5 & +50.4 & +33.2 & $-7.2$ \\
+JPEG 4:4:4 & +44.7 & +69.0 & +69.2 & -- \\
+JPEG 4:2:0 & +44.7 & +179.3 & +79.8 & -- \\
+\bottomrule
+\end{tabular}
+\caption{Rate at equal PSNR (28--48~dB; 76--96~dB for 16-bit), mean over the
+images of each group. JPEG does not support 16-bit images; JPEG 4:2:0 on colour
+photos covers 10 of the 11 images (one has no overlapping PSNR range).}
+\label{tab:ly-bd}
+\end{table}
+
+% TODO (André): rate-distortion curves, see the task note.
+\begin{figure}[ht]
+\centering
+\fbox{\parbox[c][5cm][c]{0.9\textwidth}{\centering\tbd\ Rate--distortion
+curves (PSNR against bpp) of ours, JPEG, JPEG 2000 and JPEG XL on
+\texttt{lena.pgm} and \texttt{peppers.ppm} (\texttt{figs/rd\_curves.pdf}).}}
+\caption{Rate--distortion curves. \tbd}
+\label{fig:ly-rd}
+\end{figure}
+
+Our codec needs the fewest bits at equal PSNR on every group
+(Table~\ref{tab:ly-bd}, Figure~\ref{fig:ly-rd}): 7.5--14.2\% fewer than
+JPEG~2000, which uses the same wavelet. The gain is largest on colour images,
+mainly from the per-image KLT. JPEG~XL is close on grayscale but far behind on
+colour, as it optimises perceptual quality in its own colour space rather than
+RGB PSNR; on 16-bit images its curve stops near 84~dB, so its BD-rate covers
+only the lower part of the range. JPEG needs 45--180\% more bits; its 4:2:0
+default discards colour detail that PSNR counts.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{lrrrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{encode (s/Mpixel)} & \multicolumn{3}{c}{decode (s/Mpixel)} & \multicolumn{2}{c}{memory (MB)} \\
+Codec & 8-bit & colour & 16-bit & 8-bit & colour & 16-bit & colour & 16-bit \\
+\midrule
+Ours & 0.15 & 0.46 & 0.13 & 0.09 & 0.17 & 0.05 & 40 & 141 \\
+Ours, 4 threads & 0.11 & 0.28 & 0.07 & 0.08 & 0.16 & 0.05 & 40 & 143 \\
+JPEG 2000 & 0.08 & 0.23 & 0.12 & 0.04 & 0.11 & 0.08 & 22 & 71 \\
+JPEG XL & 0.35 & 0.34 & 0.33 & 0.03 & 0.04 & 0.02 & 66 & 258 \\
+JPEG 4:2:0 & 0.01 & 0.02 & -- & 0.01 & 0.01 & -- & 5 & -- \\
+\bottomrule
+\end{tabular}
+\caption{Time per megapixel (mean over the group) and peak encoder memory
+(largest image of the group). Colour is the group of colour photos.}
+\label{tab:ly-speed}
+\end{table}
+
+On one thread our encoder takes up to twice as long as JPEG~2000
+(Table~\ref{tab:ly-speed}), mostly for the trial quantizations and real decodes
+of the rate control, and about as long as JPEG~XL; with the default 4 threads it
+is close to JPEG~2000. The decoder is about 1.5 times slower than JPEG~2000,
+since it repeats the serial context decoding. Memory is about 16 bytes per
+sample when encoding (coefficients, quantized values, reconstruction and output),
+twice JPEG~2000 and below JPEG~XL.
 
 \section{Conclusions and Discussion}
 \label{sec:conclusions}
@@ -638,5 +979,20 @@ the remaining 1.5\% gap to JPEG-XL on 8-bit grayscale. Palette mode is used for
 every image with at most 256 colours without comparing its cost with prediction;
 this was the best choice on all such test images, but a smooth image with few
 colours could be coded better by prediction.
+
+\paragraph{Lossy codec.}
+\label{sec:ly-discussion}
+The codec has the best rate--distortion of all tested codecs on every group,
+7.5--14.2\% fewer bits than JPEG~2000 at equal PSNR. The gain does not come from
+a single block but from many small measured choices on top of a JPEG~2000-like
+transform: a colour transform fitted to each image, a dead zone with centroid
+reconstruction, and context modelling that uses neighbours, parents, luma and
+signs. The price is speed: the rate control decodes the image several times, and
+the single entropy-coded stream keeps coding and decoding serial. The codec is
+designed for PSNR only, so it may not look better than JPEG~XL at the same PSNR,
+since JPEG~XL optimises perceptual quality. Features that do not raise PSNR, such
+as quality layers, progressive decoding and region of interest, were left out.
+Splitting the stream per component or per band would allow parallel entropy
+coding at a small cost in compression, as with the tiles of the lossless codec.
 
 \end{document}
