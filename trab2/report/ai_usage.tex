@@ -1,0 +1,64 @@
+\documentclass{article}
+\usepackage[a4paper, margin=3cm]{geometry}
+
+\title{Informação e Codificação - Miniprojeto 2\\[2pt] \large Use of AI}
+\author{André Silva \and Dinis Oliveira \and Rafael Ferreira}
+\date{December 2026}
+
+\begin{document}
+
+\maketitle
+
+This project was developed with the support of an AI assistant (Claude, by
+Anthropic). We followed the same process for each part of the work: understand
+the possible approaches, choose between them, implement the chosen design, test
+it, and improve it. The assistant supported each of these stages, while the
+decisions at every stage were made by the group. This document describes how it
+was used in each one.
+
+\paragraph{1. Understanding the approaches.}
+Before designing each block of the codecs, we studied the techniques that could
+be used for it: prediction and context modelling for the lossless codec,
+transforms, quantization and rate control for the lossy codec, and colour
+transforms and entropy coding for both. We also looked at how existing codecs,
+such as JPEG-LS, JPEG~2000 and JPEG~XL, combine these techniques, and what each
+one does well. The assistant helped us understand them, through explanations,
+small worked examples and answers to our questions, so that we knew how each
+technique reduces the number of bits before deciding whether to use it.
+
+\paragraph{2. Choosing.}
+For each block we listed alternatives, including ones suggested by the
+assistant, and compared them on the test images given with the assignment.
+Each choice was made from these measurements, considering compression together
+with speed, memory and complexity. The tables in the report are the record of
+these comparisons, and the report explains why each option was chosen or
+discarded.
+
+\paragraph{3. Implementing.}
+The assistant was used extensively to write code: the Python image tools, the
+two codecs in C, and the scripts used for the experiments, benchmarks and
+figures. It worked from the requirements and the design that we defined, such as
+the supported image formats, exact reconstruction for the lossless codec,
+quality targets for the lossy codec, and the limits on speed and memory. We
+reviewed the code, integrated it into the project and ran it.
+
+\paragraph{4. Testing.}
+Both codecs were tested on all the test images, checking that every decoded
+image matches the original (lossless) or reaches the requested quality (lossy).
+They were also tested on edge cases, such as very small images, unusual sample
+ranges and both byte orders, and on damaged files, which must be rejected
+instead of producing a wrong image. All results in the report come from our
+own runs of the codecs and of the reference codecs.
+
+\paragraph{5. Improving.}
+Once each codec worked, we went through several rounds of improvements. In each
+round, possible changes were proposed, implemented and measured on the test
+images, and kept only when they improved the results; ideas that did not help
+were discarded. This is also how the final parameters of both codecs, such as
+context sizes, tile size and quantization settings, were chosen.
+
+\paragraph{Report.}
+The assistant was also used to help write and revise the report, based on our
+results and on the decisions taken during the project.
+
+\end{document}
